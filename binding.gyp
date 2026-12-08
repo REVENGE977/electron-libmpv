@@ -31,6 +31,10 @@
           "cflags_cc": ["-std=c++17"],
           "dependencies": ["electron-libmpv-helper"]
         }],
+        ["OS=='linux' and target_arch=='x64'", {
+          "cflags": ["-march=x86-64", "-mtune=generic"],
+          "cflags_cc": ["-march=x86-64", "-mtune=generic"]
+        }],
         ["OS=='mac'", {
           "libraries": [
             "-framework OpenGL",
@@ -54,6 +58,10 @@
         ["OS=='linux'", {
           "libraries": ["-ldl", "-lpthread"],
           "cflags_cc": ["-std=c++17", "-pthread"]
+        }],
+        ["OS=='linux' and target_arch=='x64'", {
+          "cflags": ["-march=x86-64", "-mtune=generic"],
+          "cflags_cc": ["-march=x86-64", "-mtune=generic"]
         }],
         ["OS!='linux'", {
           "type": "none",
