@@ -56,6 +56,8 @@ declare module 'electron-libmpv' {
             height?: number;
             hdr?: boolean;
             preferGpu?: boolean;
+            preferredAdapterVendorId?: number;
+            preferredAdapterDeviceId?: number;
         }
 
         export interface MpvInitResult {
@@ -63,6 +65,10 @@ declare module 'electron-libmpv' {
             backend?: string;
             sharedTexture?: boolean;
             hdrSupported?: boolean;
+            adapterVendorId?: number;
+            adapterDeviceId?: number;
+            adapterDescription?: string;
+            crossAdapterBridge?: boolean;
             libmpvPath?: string;
             gpuError?: string;
             error?: string;
@@ -76,6 +82,10 @@ declare module 'electron-libmpv' {
             backend: string;
             sharedTexture: boolean;
             hdrSupported: boolean;
+            adapterVendorId?: number;
+            adapterDeviceId?: number;
+            adapterDescription?: string;
+            crossAdapterBridge?: boolean;
         }
 
         export type MpvObserveFormat = 'string' | 'double' | 'flag' | 'int64' | 'node';

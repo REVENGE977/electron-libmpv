@@ -190,6 +190,12 @@ private:
     std::string backend_name_ = "uninitialized";
     bool backend_shared_texture_ = false;
     bool backend_hdr_supported_ = false;
+    uint32_t preferred_adapter_vendor_id_ = 0;
+    uint32_t preferred_adapter_device_id_ = 0;
+    uint32_t backend_adapter_vendor_id_ = 0;
+    uint32_t backend_adapter_device_id_ = 0;
+    std::string backend_adapter_description_;
+    bool backend_cross_adapter_bridge_ = false;
 
     int target_width_ = 1280;
     int target_height_ = 720;
@@ -432,6 +438,7 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
     if (prefer_gpu) {
         auto candidates = CreateGpuBackends();
         for (auto& candidate : candidates) {
+            candidate->setPreferredAdapter(preferred_adapter_vendor_id_, preferred_adapter_device_id_);
             std::string candidate_err;
             if (candidate->init(api_, mpv_, &render_ctx_, candidate_err)) {
                 backend_ = std::move(candidate);
@@ -503,6 +510,10 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
             backend_name_ = backend_->name();
             backend_shared_texture_ = backend_->supportsSharedTexture();
             backend_hdr_supported_ = backend_->supportsHdr();
+            backend_adapter_vendor_id_ = backend_->adapterVendorId();
+            backend_adapter_device_id_ = backend_->adapterDeviceId();
+            backend_adapter_description_ = backend_->adapterDescription();
+            backend_cross_adapter_bridge_ = backend_->usesCrossAdapterBridge();
         }
     }
     init_cv_.notify_all();
@@ -510,6 +521,9 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
     if (!init_ok || !render_ctx_ || !backend_) {
         return;
     }
+
+    int consecutive_render_errors = 0;
+    constexpr int kRenderErrorFallbackThreshold = 10;
 
     while (true) {
         bool do_frame = false;
@@ -573,7 +587,12 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
                     backend_name_ = backend_->name();
                     backend_shared_texture_ = false;
                     backend_hdr_supported_ = false;
+                    backend_adapter_vendor_id_ = 0;
+                    backend_adapter_device_id_ = 0;
+                    backend_adapter_description_.clear();
+                    backend_cross_adapter_bridge_ = false;
                 }
+                consecutive_render_errors = 0;
                 do_resize = false;
                 force_redraw = true;
             } else {
@@ -616,8 +635,27 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
         if (!backend_->renderFrame(api_, render_ctx_, slot, dispatched->frame, render_err)) {
             backend_->releaseSlot(slot);
             delete dispatched;
+            ++consecutive_render_errors;
+            if (consecutive_render_errors >= kRenderErrorFallbackThreshold && backend_->supportsSharedTexture()) {
+                if (has_event_tsfn_ && !destroyed_.load(std::memory_order_acquire)) {
+                    std::string err_msg = "Repeated GPU renderFrame failures (" + render_err + "); switching to software fallback";
+                    auto alive = alive_;
+                    event_tsfn_.NonBlockingCall([alive, err_msg](Napi::Env env, Napi::Function js_callback) {
+                        if (!alive->load(std::memory_order_acquire) || !js_callback || js_callback.IsEmpty()) return;
+                        Napi::Object payload = Napi::Object::New(env);
+                        payload.Set("type", "log-message");
+                        payload.Set("prefix", "electron-libmpv");
+                        payload.Set("level", "error");
+                        payload.Set("text", err_msg);
+                        js_callback.Call({ payload });
+                    });
+                }
+                std::lock_guard<std::mutex> lock(render_mutex_);
+                render_fallback_requested_ = true;
+            }
             continue;
         }
+        consecutive_render_errors = 0;
 
         if (!has_frame_tsfn_ || destroyed_.load(std::memory_order_acquire)) {
             backend_->releaseSlot(slot);
@@ -744,6 +782,12 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
         if (opts.Has("preferGpu") && opts.Get("preferGpu").IsBoolean()) {
             prefer_gpu = opts.Get("preferGpu").As<Napi::Boolean>().Value();
         }
+        if (opts.Has("preferredAdapterVendorId") && opts.Get("preferredAdapterVendorId").IsNumber()) {
+            preferred_adapter_vendor_id_ = opts.Get("preferredAdapterVendorId").As<Napi::Number>().Uint32Value();
+        }
+        if (opts.Has("preferredAdapterDeviceId") && opts.Get("preferredAdapterDeviceId").IsNumber()) {
+            preferred_adapter_device_id_ = opts.Get("preferredAdapterDeviceId").As<Napi::Number>().Uint32Value();
+        }
     }
 
     std::setlocale(LC_NUMERIC, "C");
@@ -832,6 +876,10 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
     result.Set("backend", backend_name_);
     result.Set("sharedTexture", backend_shared_texture_);
     result.Set("hdrSupported", backend_hdr_supported_);
+    result.Set("adapterVendorId", Napi::Number::New(env, backend_adapter_vendor_id_));
+    result.Set("adapterDeviceId", Napi::Number::New(env, backend_adapter_device_id_));
+    result.Set("adapterDescription", backend_adapter_description_);
+    result.Set("crossAdapterBridge", backend_cross_adapter_bridge_);
     result.Set("libmpvPath", api_.loaded_path);
     if (!gpu_init_error_.empty()) {
         result.Set("gpuError", gpu_init_error_);
@@ -1005,6 +1053,10 @@ Napi::Value MpvPlayer::GetBackendInfo(const Napi::CallbackInfo& info) {
     obj.Set("backend", backend_name_);
     obj.Set("sharedTexture", backend_shared_texture_);
     obj.Set("hdrSupported", backend_hdr_supported_);
+    obj.Set("adapterVendorId", Napi::Number::New(env, backend_adapter_vendor_id_));
+    obj.Set("adapterDeviceId", Napi::Number::New(env, backend_adapter_device_id_));
+    obj.Set("adapterDescription", backend_adapter_description_);
+    obj.Set("crossAdapterBridge", backend_cross_adapter_bridge_);
     return obj;
 }
 

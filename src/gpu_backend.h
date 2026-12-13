@@ -55,6 +55,11 @@ public:
     virtual const char* name() const = 0;
     virtual bool supportsSharedTexture() const = 0;
     virtual bool supportsHdr() const = 0;
+    virtual uint32_t adapterVendorId() const { return 0; }
+    virtual uint32_t adapterDeviceId() const { return 0; }
+    virtual std::string adapterDescription() const { return ""; }
+    virtual bool usesCrossAdapterBridge() const { return false; }
+    virtual void setPreferredAdapter(uint32_t /*vendor_id*/, uint32_t /*device_id*/) {}
 
     // Called on the dedicated render thread.
     virtual bool init(const MpvApi& api, mpv_handle* mpv, mpv_render_context** out_ctx, std::string& out_error) = 0;

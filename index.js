@@ -18,12 +18,19 @@ class Mpv {
 
     initialize(options = {}) {
         if (!this.player) return { ok: false, error: "Player destroyed" };
-        return this.player.initialize({
+        const initOpts = {
             width: Math.round(options.width || 1280),
             height: Math.round(options.height || 720),
             hdr: Boolean(options.hdr),
             preferGpu: options.preferGpu !== false,
-        });
+        };
+        if (typeof options.preferredAdapterVendorId === "number" && options.preferredAdapterVendorId > 0) {
+            initOpts.preferredAdapterVendorId = options.preferredAdapterVendorId >>> 0;
+        }
+        if (typeof options.preferredAdapterDeviceId === "number" && options.preferredAdapterDeviceId > 0) {
+            initOpts.preferredAdapterDeviceId = options.preferredAdapterDeviceId >>> 0;
+        }
+        return this.player.initialize(initOpts);
     }
 
     resize(width, height, hdr) {
@@ -77,6 +84,10 @@ class Mpv {
             backend: "none",
             sharedTexture: false,
             hdrSupported: false,
+            adapterVendorId: 0,
+            adapterDeviceId: 0,
+            adapterDescription: "",
+            crossAdapterBridge: false,
         };
     }
 

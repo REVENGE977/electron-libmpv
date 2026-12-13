@@ -90,61 +90,162 @@ inline HANDLE DuplicateWinNtHandle(HANDLE src) {
     return dup;
 }
 
+inline void QueryD3D11AdapterInfo(
+    ID3D11Device* device,
+    uint32_t& out_vendor,
+    uint32_t& out_device,
+    std::string& out_desc
+) {
+    out_vendor = 0;
+    out_device = 0;
+    out_desc.clear();
+    if (!device) return;
+
+    IDXGIDevice* dxgi_dev = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) || !dxgi_dev) {
+        return;
+    }
+    IDXGIAdapter* adapter = nullptr;
+    if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) && adapter) {
+        DXGI_ADAPTER_DESC desc = {};
+        if (SUCCEEDED(adapter->GetDesc(&desc))) {
+            out_vendor = desc.VendorId;
+            out_device = desc.DeviceId;
+            int needed = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr, nullptr);
+            if (needed > 1) {
+                std::string utf8(static_cast<size_t>(needed - 1), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, utf8.data(), needed, nullptr, nullptr);
+                out_desc = std::move(utf8);
+            }
+        }
+        adapter->Release();
+    }
+    dxgi_dev->Release();
+}
+
+inline bool CreateD3D11DeviceForAdapter(
+    IDXGIAdapter* adapter,
+    ID3D11Device** out_device,
+    ID3D11DeviceContext** out_context
+) {
+    *out_device = nullptr;
+    *out_context = nullptr;
+
+    UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    D3D_FEATURE_LEVEL feature_levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+    };
+    D3D_FEATURE_LEVEL chosen_level = D3D_FEATURE_LEVEL_11_0;
+    D3D_DRIVER_TYPE driver_type = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+
+    HRESULT hr = D3D11CreateDevice(
+        adapter,
+        driver_type,
+        nullptr,
+        create_flags,
+        feature_levels,
+        static_cast<UINT>(sizeof(feature_levels) / sizeof(feature_levels[0])),
+        D3D11_SDK_VERSION,
+        out_device,
+        &chosen_level,
+        out_context
+    );
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(
+            adapter,
+            driver_type,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            &feature_levels[1],
+            1,
+            D3D11_SDK_VERSION,
+            out_device,
+            &chosen_level,
+            out_context
+        );
+    }
+    if (FAILED(hr) || !*out_device || !*out_context) {
+        if (*out_context) { (*out_context)->Release(); *out_context = nullptr; }
+        if (*out_device) { (*out_device)->Release(); *out_device = nullptr; }
+        return false;
+    }
+
+    ID3D11Multithread* mt = nullptr;
+    if (SUCCEEDED((*out_device)->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+        mt->Release();
+    }
+    return true;
+}
+
+inline IDXGIAdapter1* FindDxgiAdapterByIds(uint32_t vendor_id, uint32_t device_id) {
+    if (vendor_id == 0) return nullptr;
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+        return nullptr;
+    }
+    IDXGIAdapter1* fallback_vendor_match = nullptr;
+    IDXGIAdapter1* exact_match = nullptr;
+    for (UINT i = 0; ; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            if (desc.VendorId == vendor_id && (device_id == 0 || desc.DeviceId == device_id)) {
+                exact_match = adapter;
+                break;
+            }
+            if (!fallback_vendor_match && desc.VendorId == vendor_id) {
+                fallback_vendor_match = adapter;
+                continue;
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    if (exact_match) {
+        if (fallback_vendor_match) fallback_vendor_match->Release();
+        return exact_match;
+    }
+    return fallback_vendor_match;
+}
+
 class WinAngleD3D11Backend final : public RenderBackend {
 public:
     const char* name() const override { return "angle-d3d11"; }
     bool supportsSharedTexture() const override { return true; }
     bool supportsHdr() const override { return hdr_supported_; }
+    uint32_t adapterVendorId() const override { return adapter_vendor_id_; }
+    uint32_t adapterDeviceId() const override { return adapter_device_id_; }
+    std::string adapterDescription() const override { return adapter_description_; }
+    void setPreferredAdapter(uint32_t vendor_id, uint32_t device_id) override {
+        preferred_vendor_id_ = vendor_id;
+        preferred_device_id_ = device_id;
+    }
 
     bool init(const MpvApi& api, mpv_handle* mpv, mpv_render_context** out_ctx, std::string& out_error) override {
         if (!loadAngleLibs(out_error)) return false;
 
-        UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        D3D_FEATURE_LEVEL feature_levels[] = {
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-        };
-        D3D_FEATURE_LEVEL chosen_level = D3D_FEATURE_LEVEL_11_0;
-
-        HRESULT hr = D3D11CreateDevice(
-            nullptr,
-            D3D_DRIVER_TYPE_HARDWARE,
-            nullptr,
-            create_flags,
-            feature_levels,
-            static_cast<UINT>(sizeof(feature_levels) / sizeof(feature_levels[0])),
-            D3D11_SDK_VERSION,
-            &d3d_device_,
-            &chosen_level,
-            &d3d_context_
-        );
-        if (FAILED(hr)) {
-            // Retry without D3D_FEATURE_LEVEL_11_1 on older WDDM stacks.
-            hr = D3D11CreateDevice(
-                nullptr,
-                D3D_DRIVER_TYPE_HARDWARE,
-                nullptr,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                &feature_levels[1],
-                1,
-                D3D11_SDK_VERSION,
-                &d3d_device_,
-                &chosen_level,
-                &d3d_context_
-            );
+        bool created = false;
+        if (preferred_vendor_id_ != 0) {
+            IDXGIAdapter1* preferred = FindDxgiAdapterByIds(preferred_vendor_id_, preferred_device_id_);
+            if (preferred) {
+                created = CreateD3D11DeviceForAdapter(preferred, &d3d_device_, &d3d_context_);
+                preferred->Release();
+            }
         }
-        if (FAILED(hr) || !d3d_device_ || !d3d_context_) {
+        if (!created) {
+            created = CreateD3D11DeviceForAdapter(nullptr, &d3d_device_, &d3d_context_);
+        }
+        if (!created || !d3d_device_ || !d3d_context_) {
             out_error = "D3D11CreateDevice failed";
             cleanupContext();
             return false;
         }
-
-        // Enable multithread protection for zero-copy D3D11VA hardware decoding.
-        ID3D11Multithread* mt = nullptr;
-        if (SUCCEEDED(d3d_device_->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) && mt) {
-            mt->SetMultithreadProtected(TRUE);
-            mt->Release();
-        }
+        QueryD3D11AdapterInfo(d3d_device_, adapter_vendor_id_, adapter_device_id_, adapter_description_);
 
         egl_device_ = eglCreateDeviceANGLE_(kEglD3d11DeviceAngle, d3d_device_, nullptr);
         if (!egl_device_) {
@@ -614,6 +715,11 @@ private:
 
     ID3D11Device* d3d_device_ = nullptr;
     ID3D11DeviceContext* d3d_context_ = nullptr;
+    uint32_t preferred_vendor_id_ = 0;
+    uint32_t preferred_device_id_ = 0;
+    uint32_t adapter_vendor_id_ = 0;
+    uint32_t adapter_device_id_ = 0;
+    std::string adapter_description_;
     EGLDeviceEXT egl_device_ = nullptr;
     EGLDisplay egl_display_ = kEglNoDisplay;
     EGLConfig egl_config_ = nullptr;
@@ -678,6 +784,14 @@ public:
     const char* name() const override { return "wgl-d3d11"; }
     bool supportsSharedTexture() const override { return true; }
     bool supportsHdr() const override { return hdr_supported_; }
+    uint32_t adapterVendorId() const override { return adapter_vendor_id_; }
+    uint32_t adapterDeviceId() const override { return adapter_device_id_; }
+    std::string adapterDescription() const override { return adapter_description_; }
+    bool usesCrossAdapterBridge() const override { return cross_adapter_bridge_; }
+    void setPreferredAdapter(uint32_t vendor_id, uint32_t device_id) override {
+        preferred_vendor_id_ = vendor_id;
+        preferred_device_id_ = device_id;
+    }
 
     bool init(const MpvApi& api, mpv_handle* mpv, mpv_render_context** out_ctx, std::string& out_error) override {
         if (!initWglContext(out_error)) {
@@ -797,10 +911,23 @@ public:
             return false;
         }
 
-        if (s.render_tex) {
-            d3d_context_->CopyResource(s.d3d_tex, s.render_tex);
+        if (export_d3d_device_ && export_d3d_context_ && s.staging_tex && s.render_tex) {
+            d3d_context_->CopyResource(s.staging_tex, s.render_tex);
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            HRESULT hr = d3d_context_->Map(s.staging_tex, 0, D3D11_MAP_READ, 0, &mapped);
+            if (FAILED(hr) || !mapped.pData) {
+                out_error = "Failed to map cross-adapter staging texture";
+                return false;
+            }
+            export_d3d_context_->UpdateSubresource(s.d3d_tex, 0, nullptr, mapped.pData, mapped.RowPitch, 0);
+            d3d_context_->Unmap(s.staging_tex, 0);
+            export_d3d_context_->Flush();
+        } else {
+            if (s.render_tex) {
+                d3d_context_->CopyResource(s.d3d_tex, s.render_tex);
+            }
+            d3d_context_->Flush();
         }
-        d3d_context_->Flush();
         api.render_context_report_swap(ctx);
 
         HANDLE dup = DuplicateWinNtHandle(s.nt_handle);
@@ -837,7 +964,8 @@ public:
 private:
     struct SurfaceSlot {
         ID3D11Texture2D* d3d_tex = nullptr;
-        ID3D11Texture2D* render_tex = nullptr;  // Optional non-shared render target if driver rejects SHARED_NTHANDLE in interop
+        ID3D11Texture2D* render_tex = nullptr;   // Non-shared WGL_NV_DX_interop2 render target on d3d_device_
+        ID3D11Texture2D* staging_tex = nullptr;  // Cross-adapter CPU readback staging texture (only when WGL != Electron GPU)
         HANDLE nt_handle = nullptr;
         HANDLE dx_object = nullptr;
         GLuint texture = 0;
@@ -987,50 +1115,8 @@ private:
     }
 
     bool tryCreateD3D11Device(IDXGIAdapter* adapter) {
-        UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        D3D_FEATURE_LEVEL feature_levels[] = {
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-        };
-        D3D_FEATURE_LEVEL chosen_level = D3D_FEATURE_LEVEL_11_0;
-        D3D_DRIVER_TYPE driver_type = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
-
-        HRESULT hr = D3D11CreateDevice(
-            adapter,
-            driver_type,
-            nullptr,
-            create_flags,
-            feature_levels,
-            static_cast<UINT>(sizeof(feature_levels) / sizeof(feature_levels[0])),
-            D3D11_SDK_VERSION,
-            &d3d_device_,
-            &chosen_level,
-            &d3d_context_
-        );
-        if (FAILED(hr)) {
-            hr = D3D11CreateDevice(
-                adapter,
-                driver_type,
-                nullptr,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                &feature_levels[1],
-                1,
-                D3D11_SDK_VERSION,
-                &d3d_device_,
-                &chosen_level,
-                &d3d_context_
-            );
-        }
-        if (FAILED(hr) || !d3d_device_ || !d3d_context_) {
-            if (d3d_context_) { d3d_context_->Release(); d3d_context_ = nullptr; }
-            if (d3d_device_) { d3d_device_->Release(); d3d_device_ = nullptr; }
+        if (!CreateD3D11DeviceForAdapter(adapter, &d3d_device_, &d3d_context_)) {
             return false;
-        }
-
-        ID3D11Multithread* mt = nullptr;
-        if (SUCCEEDED(d3d_device_->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) && mt) {
-            mt->SetMultithreadProtected(TRUE);
-            mt->Release();
         }
 
         gl_dx_device_ = wglDXOpenDeviceNV_(d3d_device_);
@@ -1043,32 +1129,65 @@ private:
     }
 
     bool initD3D11Interop(std::string& out_error) {
-        if (tryCreateD3D11Device(nullptr)) {
-            return true;
+        bool ok = false;
+        if (preferred_vendor_id_ != 0) {
+            IDXGIAdapter1* preferred = FindDxgiAdapterByIds(preferred_vendor_id_, preferred_device_id_);
+            if (preferred) {
+                ok = tryCreateD3D11Device(preferred);
+                preferred->Release();
+            }
+        }
+        if (!ok) {
+            ok = tryCreateD3D11Device(nullptr);
         }
 
         // On multi-GPU systems (e.g. hybrid iGPU + dGPU), WGL may be bound to a non-default adapter.
-        IDXGIFactory1* factory = nullptr;
-        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
-            for (UINT i = 0; ; ++i) {
-                IDXGIAdapter1* adapter = nullptr;
-                if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) {
-                    break;
+        if (!ok) {
+            IDXGIFactory1* factory = nullptr;
+            if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+                for (UINT i = 0; ; ++i) {
+                    IDXGIAdapter1* adapter = nullptr;
+                    if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) {
+                        break;
+                    }
+                    DXGI_ADAPTER_DESC1 desc = {};
+                    bool is_sw = SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
+                    ok = !is_sw && tryCreateD3D11Device(adapter);
+                    adapter->Release();
+                    if (ok) {
+                        break;
+                    }
                 }
-                DXGI_ADAPTER_DESC1 desc = {};
-                bool is_sw = SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
-                bool ok = !is_sw && tryCreateD3D11Device(adapter);
-                adapter->Release();
-                if (ok) {
-                    factory->Release();
-                    return true;
-                }
+                factory->Release();
             }
-            factory->Release();
         }
 
-        out_error = "wglDXOpenDeviceNV failed for all hardware D3D11 adapters";
-        return false;
+        if (!ok) {
+            out_error = "wglDXOpenDeviceNV failed for all hardware D3D11 adapters";
+            return false;
+        }
+
+        QueryD3D11AdapterInfo(d3d_device_, adapter_vendor_id_, adapter_device_id_, adapter_description_);
+
+        // If WGL's OpenGL ICD is bound to a different physical GPU than Electron's GPU process
+        // (common on hybrid Intel/AMD + NVIDIA laptops with "Let Windows decide"), create a
+        // lightweight D3D11 export device on Electron's GPU so the shared NT handle lives on the
+        // exact adapter Electron opens it from (avoiding silent cross-adapter black frames).
+        bool adapter_mismatch = preferred_vendor_id_ != 0 && (
+            adapter_vendor_id_ != preferred_vendor_id_ ||
+            (preferred_device_id_ != 0 && adapter_device_id_ != preferred_device_id_)
+        );
+        if (adapter_mismatch) {
+            IDXGIAdapter1* target = FindDxgiAdapterByIds(preferred_vendor_id_, preferred_device_id_);
+            if (target) {
+                if (CreateD3D11DeviceForAdapter(target, &export_d3d_device_, &export_d3d_context_)) {
+                    cross_adapter_bridge_ = true;
+                    QueryD3D11AdapterInfo(export_d3d_device_, adapter_vendor_id_, adapter_device_id_, adapter_description_);
+                }
+                target->Release();
+            }
+        }
+        return true;
     }
 
     bool probeHdrSupport() {
@@ -1092,7 +1211,8 @@ private:
         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
-        HRESULT hr = d3d_device_->CreateTexture2D(&desc, nullptr, &slot.d3d_tex);
+        ID3D11Device* shared_device = export_d3d_device_ ? export_d3d_device_ : d3d_device_;
+        HRESULT hr = shared_device->CreateTexture2D(&desc, nullptr, &slot.d3d_tex);
         if (FAILED(hr) || !slot.d3d_tex) {
             out_error = "ID3D11Device::CreateTexture2D failed";
             return false;
@@ -1116,28 +1236,43 @@ private:
 
         glGenTextures_(1, &slot.texture);
 
-        // Try direct zero-copy registration of the shared NT-handle texture first.
-        slot.dx_object = wglDXRegisterObjectNV_(
-            gl_dx_device_, slot.d3d_tex, slot.texture, kGlTexture2d, kWglAccessReadWriteNv
-        );
+        // Always render into a non-shared D3D11 texture registered with WGL_NV_DX_interop2 and
+        // copy into the SHARED_NTHANDLE texture via CopyResource (or cross-adapter staging).
+        // Many Windows 10 Intel/AMD drivers accept SHARED_NTHANDLE in wglDXRegisterObjectNV
+        // yet silently produce black frames when read cross-process by Chromium.
+        D3D11_TEXTURE2D_DESC render_desc = desc;
+        render_desc.MiscFlags = 0;
+        hr = d3d_device_->CreateTexture2D(&render_desc, nullptr, &slot.render_tex);
+        if (SUCCEEDED(hr) && slot.render_tex) {
+            slot.dx_object = wglDXRegisterObjectNV_(
+                gl_dx_device_, slot.render_tex, slot.texture, kGlTexture2d, kWglAccessReadWriteNv
+            );
+        }
 
-        // Some drivers reject SHARED_NTHANDLE textures in WGL_NV_DX_interop2;
-        // fall back to an interop-registered GPU render texture + VRAM CopyResource.
-        if (!slot.dx_object) {
-            D3D11_TEXTURE2D_DESC render_desc = desc;
-            render_desc.MiscFlags = 0;
-            hr = d3d_device_->CreateTexture2D(&render_desc, nullptr, &slot.render_tex);
-            if (SUCCEEDED(hr) && slot.render_tex) {
-                slot.dx_object = wglDXRegisterObjectNV_(
-                    gl_dx_device_, slot.render_tex, slot.texture, kGlTexture2d, kWglAccessReadWriteNv
-                );
-            }
+        if (!slot.dx_object && !export_d3d_device_) {
+            slot.dx_object = wglDXRegisterObjectNV_(
+                gl_dx_device_, slot.d3d_tex, slot.texture, kGlTexture2d, kWglAccessReadWriteNv
+            );
         }
 
         if (!slot.dx_object) {
             out_error = "wglDXRegisterObjectNV failed for D3D11 texture";
             destroySlot(slot);
             return false;
+        }
+
+        if (export_d3d_device_) {
+            D3D11_TEXTURE2D_DESC staging_desc = desc;
+            staging_desc.Usage = D3D11_USAGE_STAGING;
+            staging_desc.BindFlags = 0;
+            staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            staging_desc.MiscFlags = 0;
+            hr = d3d_device_->CreateTexture2D(&staging_desc, nullptr, &slot.staging_tex);
+            if (FAILED(hr) || !slot.staging_tex) {
+                out_error = "ID3D11Device::CreateTexture2D (cross-adapter staging) failed";
+                destroySlot(slot);
+                return false;
+            }
         }
 
         if (!wglDXLockObjectsNV_(gl_dx_device_, 1, &slot.dx_object)) {
@@ -1186,6 +1321,10 @@ private:
             CloseHandle(s.nt_handle);
             s.nt_handle = nullptr;
         }
+        if (s.staging_tex) {
+            s.staging_tex->Release();
+            s.staging_tex = nullptr;
+        }
         if (s.render_tex) {
             s.render_tex->Release();
             s.render_tex = nullptr;
@@ -1223,6 +1362,9 @@ private:
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
         }
+        if (export_d3d_context_) { export_d3d_context_->Release(); export_d3d_context_ = nullptr; }
+        if (export_d3d_device_) { export_d3d_device_->Release(); export_d3d_device_ = nullptr; }
+        cross_adapter_bridge_ = false;
         if (d3d_context_) { d3d_context_->Release(); d3d_context_ = nullptr; }
         if (d3d_device_) { d3d_device_->Release(); d3d_device_ = nullptr; }
         if (opengl32_lib_) { FreeLibrary(opengl32_lib_); opengl32_lib_ = nullptr; }
@@ -1235,7 +1377,16 @@ private:
 
     ID3D11Device* d3d_device_ = nullptr;
     ID3D11DeviceContext* d3d_context_ = nullptr;
+    ID3D11Device* export_d3d_device_ = nullptr;
+    ID3D11DeviceContext* export_d3d_context_ = nullptr;
     HANDLE gl_dx_device_ = nullptr;
+
+    uint32_t preferred_vendor_id_ = 0;
+    uint32_t preferred_device_id_ = 0;
+    uint32_t adapter_vendor_id_ = 0;
+    uint32_t adapter_device_id_ = 0;
+    std::string adapter_description_;
+    bool cross_adapter_bridge_ = false;
 
     bool hdr_supported_ = false;
     bool hdr_active_ = false;
