@@ -174,7 +174,6 @@ public:
         }
 
         glFinish();
-        api.render_context_report_swap(ctx);
 
         // Retain IOSurface per dispatched frame so a concurrent resize/destroySurfaces()
         // can never free the IOSurfaceRef before Electron's main thread calls importSharedTexture().

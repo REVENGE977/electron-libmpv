@@ -383,7 +383,6 @@ public:
         } else {
             glFinish_();
         }
-        api.render_context_report_swap(ctx);
 
         out_frame.type = FrameHandleType::LinuxNativePixmap;
         out_frame.slot_id = slot;

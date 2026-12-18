@@ -24,6 +24,7 @@
 #include "gpu_backend_linux.h"
 #include "gpu_backend_sw.h"
 #include "linux_ipc_proto.h"
+#include "vsync_pacer.h"
 
 namespace electron_mpv {
 namespace {
@@ -164,6 +165,20 @@ private:
             w.str(slot.pixel_format);
         }
         sendMsg(EVT_SURFACE_POOL, w, fds);
+    }
+
+    void syncDisplayFpsFromMpv() {
+        if (!mpv_ || !api_.loaded) return;
+        double fps = 0.0;
+        if (api_.get_property(mpv_, "display-fps-override", MPV_FORMAT_DOUBLE, &fps) >= 0 &&
+            std::isfinite(fps) && fps > 0.0) {
+            display_fps_.store(fps, std::memory_order_release);
+        } else if (api_.get_property(mpv_, "display-fps", MPV_FORMAT_DOUBLE, &fps) >= 0 &&
+                   std::isfinite(fps) && fps > 0.0) {
+            display_fps_.store(fps, std::memory_order_release);
+        } else {
+            display_fps_.store(0.0, std::memory_order_release);
+        }
     }
 
     static void OnRenderUpdate(void* ctx) {
@@ -461,8 +476,23 @@ private:
             }
 
             uint64_t update_flags = api_.render_context_update(render_ctx_);
-            bool should_render = ((update_flags & MPV_RENDER_UPDATE_FRAME) != 0) || force_redraw;
+            bool has_update_frame = (update_flags & MPV_RENDER_UPDATE_FRAME) != 0;
+            bool should_render = has_update_frame || force_redraw;
             if (!should_render) continue;
+
+            bool block_vsync = false;
+            if (has_update_frame && api_.render_context_get_info) {
+                mpv_render_frame_info frame_info = {};
+                mpv_render_param info_param = { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &frame_info };
+                if (api_.render_context_get_info(render_ctx_, info_param) >= 0) {
+                    block_vsync = (frame_info.flags & MPV_RENDER_FRAME_INFO_BLOCK_VSYNC) != 0;
+                }
+            }
+            if (!block_vsync) {
+                vsync_pacer_.reset();
+            }
+
+            const uint64_t gen = surface_generation_.load(std::memory_order_acquire);
 
             int slot = backend_->acquireFreeSlot();
             if (slot < 0) {
@@ -472,17 +502,41 @@ private:
                     { MPV_RENDER_PARAM_INVALID, nullptr },
                 };
                 api_.render_context_render(render_ctx_, skip_params);
+                if (block_vsync) {
+                    if (!vsync_pacer_.waitForNextTick(
+                            display_fps_.load(std::memory_order_acquire),
+                            render_mutex_,
+                            render_cv_,
+                            render_stop_
+                        )) {
+                        break;
+                    }
+                }
                 api_.render_context_report_swap(render_ctx_);
                 continue;
             }
 
-            uint64_t gen = surface_generation_.load(std::memory_order_acquire);
             FrameDescriptor frame;
             std::string render_err;
             if (!backend_->renderFrame(api_, render_ctx_, slot, frame, render_err)) {
                 backend_->releaseSlot(slot);
                 continue;
             }
+
+            if (block_vsync) {
+                if (!vsync_pacer_.waitForNextTick(
+                        display_fps_.load(std::memory_order_acquire),
+                        render_mutex_,
+                        render_cv_,
+                        render_stop_
+                    )) {
+                    backend_->releaseSlot(slot);
+                    break;
+                }
+                auto now = std::chrono::steady_clock::now().time_since_epoch();
+                frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+            }
+            api_.render_context_report_swap(render_ctx_);
 
             if (frame.type == FrameHandleType::LinuxNativePixmap) {
                 Writer fw;
@@ -613,6 +667,7 @@ private:
                     return true;
                 }
 
+                syncDisplayFpsFromMpv();
                 api_.request_log_messages(mpv_, "warn");
 
                 render_init_done_ = false;
@@ -736,6 +791,9 @@ private:
                     if (!r.str(s)) return true;
                     api_.set_property_string(mpv_, name.c_str(), s.c_str());
                 }
+                if (name == "display-fps-override" || name == "override-display-fps") {
+                    syncDisplayFpsFromMpv();
+                }
                 return true;
             }
 
@@ -798,6 +856,7 @@ private:
         }
 
         if (render_thread_.joinable()) {
+            vsync_pacer_.cancel();
             {
                 std::lock_guard<std::mutex> lock(render_mutex_);
                 render_stop_ = true;
@@ -857,6 +916,8 @@ private:
     int target_height_ = 720;
     bool target_hdr_ = false;
     std::atomic<uint64_t> surface_generation_{1};
+    std::atomic<double> display_fps_{0.0};
+    VsyncPacer vsync_pacer_;
 };
 
 }  // namespace

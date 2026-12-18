@@ -420,7 +420,6 @@ public:
 
         glFinish_();
         d3d_context_->Flush();
-        api.render_context_report_swap(ctx);
 
         HANDLE dup = DuplicateWinNtHandle(s.nt_handle);
         if (!dup) {
@@ -928,7 +927,6 @@ public:
             }
             d3d_context_->Flush();
         }
-        api.render_context_report_swap(ctx);
 
         HANDLE dup = DuplicateWinNtHandle(s.nt_handle);
         if (!dup) {

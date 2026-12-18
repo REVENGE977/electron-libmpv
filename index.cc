@@ -29,6 +29,7 @@ NODE_API_MODULE(electron_libmpv, InitModule)
 #include "src/mpv_loader.h"
 #include "src/gpu_backend.h"
 #include "src/gpu_backend_sw.h"
+#include "src/vsync_pacer.h"
 #ifdef _WIN32
 #include "src/gpu_backend_win.h"
 #elif defined(__APPLE__)
@@ -152,6 +153,7 @@ private:
     Napi::Value Destroy(const Napi::CallbackInfo& info);
 
     void ShutdownInternal();
+    void SyncDisplayFpsFromMpv();
     void DrainMpvEvents(Napi::Env env, Napi::Function js_callback);
     void RenderThreadMain(bool prefer_gpu);
 
@@ -201,6 +203,8 @@ private:
     int target_height_ = 720;
     bool target_hdr_ = false;
     std::atomic<uint64_t> surface_generation_{1};
+    std::atomic<double> display_fps_{0.0};
+    VsyncPacer vsync_pacer_;
 
     std::string custom_libmpv_path_;
     std::string mpv_config_path_;
@@ -276,6 +280,7 @@ void MpvPlayer::ShutdownInternal() {
     alive_->store(false, std::memory_order_release);
 
     if (render_thread_.joinable()) {
+        vsync_pacer_.cancel();
         {
             std::lock_guard<std::mutex> lock(render_mutex_);
             render_stop_ = true;
@@ -297,6 +302,20 @@ void MpvPlayer::ShutdownInternal() {
     if (has_frame_tsfn_) {
         frame_tsfn_.Release();
         has_frame_tsfn_ = false;
+    }
+}
+
+void MpvPlayer::SyncDisplayFpsFromMpv() {
+    if (!mpv_ || !api_.loaded) return;
+    double fps = 0.0;
+    if (api_.get_property(mpv_, "display-fps-override", MPV_FORMAT_DOUBLE, &fps) >= 0 &&
+        std::isfinite(fps) && fps > 0.0) {
+        display_fps_.store(fps, std::memory_order_release);
+    } else if (api_.get_property(mpv_, "display-fps", MPV_FORMAT_DOUBLE, &fps) >= 0 &&
+               std::isfinite(fps) && fps > 0.0) {
+        display_fps_.store(fps, std::memory_order_release);
+    } else {
+        display_fps_.store(0.0, std::memory_order_release);
     }
 }
 
@@ -612,8 +631,23 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
         }
 
         uint64_t update_flags = api_.render_context_update(render_ctx_);
-        bool should_render = ((update_flags & MPV_RENDER_UPDATE_FRAME) != 0) || force_redraw;
+        bool has_update_frame = (update_flags & MPV_RENDER_UPDATE_FRAME) != 0;
+        bool should_render = has_update_frame || force_redraw;
         if (!should_render) continue;
+
+        bool block_vsync = false;
+        if (has_update_frame && api_.render_context_get_info) {
+            mpv_render_frame_info frame_info = {};
+            mpv_render_param info_param = { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &frame_info };
+            if (api_.render_context_get_info(render_ctx_, info_param) >= 0) {
+                block_vsync = (frame_info.flags & MPV_RENDER_FRAME_INFO_BLOCK_VSYNC) != 0;
+            }
+        }
+        if (!block_vsync) {
+            vsync_pacer_.reset();
+        }
+
+        const uint64_t current_gen = surface_generation_.load(std::memory_order_acquire);
 
         int slot = backend_->acquireFreeSlot();
         if (slot < 0) {
@@ -624,12 +658,22 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
                 { MPV_RENDER_PARAM_INVALID, nullptr },
             };
             api_.render_context_render(render_ctx_, skip_params);
+            if (block_vsync) {
+                if (!vsync_pacer_.waitForNextTick(
+                        display_fps_.load(std::memory_order_acquire),
+                        render_mutex_,
+                        render_cv_,
+                        render_stop_
+                    )) {
+                    break;
+                }
+            }
             api_.render_context_report_swap(render_ctx_);
             continue;
         }
 
         auto* dispatched = new DispatchedFrame();
-        dispatched->generation = surface_generation_.load(std::memory_order_acquire);
+        dispatched->generation = current_gen;
 
         std::string render_err;
         if (!backend_->renderFrame(api_, render_ctx_, slot, dispatched->frame, render_err)) {
@@ -656,6 +700,22 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
             continue;
         }
         consecutive_render_errors = 0;
+
+        if (block_vsync) {
+            if (!vsync_pacer_.waitForNextTick(
+                    display_fps_.load(std::memory_order_acquire),
+                    render_mutex_,
+                    render_cv_,
+                    render_stop_
+                )) {
+                backend_->releaseSlot(slot);
+                delete dispatched;
+                break;
+            }
+            auto now = std::chrono::steady_clock::now().time_since_epoch();
+            dispatched->frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+        }
+        api_.render_context_report_swap(render_ctx_);
 
         if (!has_frame_tsfn_ || destroyed_.load(std::memory_order_acquire)) {
             backend_->releaseSlot(slot);
@@ -848,6 +908,7 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
         return result;
     }
 
+    SyncDisplayFpsFromMpv();
     api_.request_log_messages(mpv_, "warn");
     api_.set_wakeup_callback(mpv_, &MpvPlayer::OnMpvWakeup, this);
 
@@ -992,6 +1053,10 @@ Napi::Value MpvPlayer::SetProperty(const Napi::CallbackInfo& info) {
     } else {
         std::string str = val.ToString().Utf8Value();
         res = api_.set_property_string(mpv_, name.c_str(), str.c_str());
+    }
+
+    if (res >= 0 && (name == "display-fps-override" || name == "override-display-fps")) {
+        SyncDisplayFpsFromMpv();
     }
 
     return Napi::Number::New(env, res);

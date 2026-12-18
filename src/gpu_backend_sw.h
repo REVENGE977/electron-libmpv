@@ -86,8 +86,6 @@ public:
             return false;
         }
 
-        api.render_context_report_swap(ctx);
-
         auto now = std::chrono::steady_clock::now().time_since_epoch();
         out_frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
         return true;
