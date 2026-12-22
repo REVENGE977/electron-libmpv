@@ -34,8 +34,6 @@ NODE_API_MODULE(electron_libmpv, InitModule)
 #include "src/gpu_backend_win.h"
 #elif defined(__APPLE__)
 #include "src/gpu_backend_mac.h"
-#elif defined(__linux__)
-#include "src/gpu_backend_linux.h"
 #endif
 
 namespace electron_mpv {
@@ -104,8 +102,6 @@ std::vector<std::unique_ptr<RenderBackend>> CreateGpuBackends() {
     candidates.push_back(std::make_unique<WinWglD3D11Backend>());
 #elif defined(__APPLE__)
     candidates.push_back(std::make_unique<MacIOSurfaceBackend>());
-#elif defined(__linux__)
-    candidates.push_back(std::make_unique<LinuxDmaBufBackend>());
 #endif
     return candidates;
 }
@@ -113,6 +109,7 @@ std::vector<std::unique_ptr<RenderBackend>> CreateGpuBackends() {
 struct DispatchedFrame {
     FrameDescriptor frame;
     uint64_t generation = 0;
+    std::shared_ptr<std::atomic<bool>> alive;
 
     ~DispatchedFrame() {
 #ifdef _WIN32
@@ -129,6 +126,12 @@ struct DispatchedFrame {
         }
 #endif
     }
+};
+
+struct EventDispatch {
+    bool is_wakeup = true;
+    std::string err_msg;
+    std::shared_ptr<std::atomic<bool>> alive;
 };
 
 }  // namespace
@@ -152,13 +155,19 @@ private:
     Napi::Value GetBackendInfo(const Napi::CallbackInfo& info);
     Napi::Value Destroy(const Napi::CallbackInfo& info);
 
-    void ShutdownInternal();
+    void ShutdownInternal(bool from_cleanup_hook = false);
     void SyncDisplayFpsFromMpv();
     void DrainMpvEvents(Napi::Env env, Napi::Function js_callback);
     void RenderThreadMain(bool prefer_gpu);
 
     static void OnMpvWakeup(void* ctx);
     static void OnRenderUpdate(void* ctx);
+    static void OnEnvCleanup(void* arg);
+    static void CallFrameJs(Napi::Env env, Napi::Function js_cb, MpvPlayer* ctx, DispatchedFrame* data);
+    static void CallEventJs(Napi::Env env, Napi::Function js_cb, MpvPlayer* ctx, EventDispatch* data);
+
+    using FrameTsfn = Napi::TypedThreadSafeFunction<MpvPlayer, DispatchedFrame, &MpvPlayer::CallFrameJs>;
+    using EventTsfn = Napi::TypedThreadSafeFunction<MpvPlayer, EventDispatch, &MpvPlayer::CallEventJs>;
 
     MpvApi api_;
     mpv_handle* mpv_ = nullptr;
@@ -166,8 +175,10 @@ private:
     std::unique_ptr<RenderBackend> backend_;
     std::mutex backend_mutex_;
 
-    Napi::ThreadSafeFunction event_tsfn_;
-    Napi::ThreadSafeFunction frame_tsfn_;
+    napi_env env_ = nullptr;
+    bool has_cleanup_hook_ = false;
+    EventTsfn event_tsfn_;
+    FrameTsfn frame_tsfn_;
     bool has_event_tsfn_ = false;
     bool has_frame_tsfn_ = false;
 
@@ -184,6 +195,7 @@ private:
     bool render_stop_ = false;
     bool render_frame_pending_ = false;
     bool render_resize_pending_ = false;
+    bool render_redraw_pending_ = false;
     bool render_fallback_requested_ = false;
     bool render_init_done_ = false;
     bool render_init_ok_ = false;
@@ -208,6 +220,7 @@ private:
 
     std::string custom_libmpv_path_;
     std::string mpv_config_path_;
+    std::string app_name_ = "electron-libmpv";
 };
 
 Napi::Object MpvPlayer::Init(Napi::Env env, Napi::Object exports) {
@@ -235,6 +248,10 @@ Napi::Object MpvPlayer::Init(Napi::Env env, Napi::Object exports) {
 
 MpvPlayer::MpvPlayer(const Napi::CallbackInfo& info) : Napi::ObjectWrap<MpvPlayer>(info) {
     Napi::Env env = info.Env();
+    env_ = env;
+    napi_add_env_cleanup_hook(env_, &MpvPlayer::OnEnvCleanup, this);
+    has_cleanup_hook_ = true;
+
     if (info.Length() > 0 && info[0].IsObject()) {
         Napi::Object opts = info[0].As<Napi::Object>();
 
@@ -244,22 +261,34 @@ MpvPlayer::MpvPlayer(const Napi::CallbackInfo& info) : Napi::ObjectWrap<MpvPlaye
         if (opts.Has("configPath") && opts.Get("configPath").IsString()) {
             mpv_config_path_ = opts.Get("configPath").As<Napi::String>().Utf8Value();
         }
+        if (opts.Has("appName") && opts.Get("appName").IsString()) {
+            std::string name = opts.Get("appName").As<Napi::String>().Utf8Value();
+            if (!name.empty()) app_name_ = std::move(name);
+        }
         if (opts.Has("width") && opts.Get("width").IsNumber()) {
-            target_width_ = std::max(16, opts.Get("width").As<Napi::Number>().Int32Value());
+            double d = opts.Get("width").As<Napi::Number>().DoubleValue();
+            if (std::isfinite(d)) {
+                target_width_ = std::clamp(static_cast<int>(std::lround(d)), 16, kMaxSurfaceDim);
+            }
         }
         if (opts.Has("height") && opts.Get("height").IsNumber()) {
-            target_height_ = std::max(16, opts.Get("height").As<Napi::Number>().Int32Value());
+            double d = opts.Get("height").As<Napi::Number>().DoubleValue();
+            if (std::isfinite(d)) {
+                target_height_ = std::clamp(static_cast<int>(std::lround(d)), 16, kMaxSurfaceDim);
+            }
         }
         if (opts.Has("onEvent") && opts.Get("onEvent").IsFunction()) {
-            event_tsfn_ = Napi::ThreadSafeFunction::New(
-                env, opts.Get("onEvent").As<Napi::Function>(), "MpvEvents", 0, 1
+            event_tsfn_ = EventTsfn::New(
+                env, opts.Get("onEvent").As<Napi::Function>(), "MpvEvents", 0, 1, this
             );
+            event_tsfn_.Unref(env);
             has_event_tsfn_ = true;
         }
         if (opts.Has("onFrame") && opts.Get("onFrame").IsFunction()) {
-            frame_tsfn_ = Napi::ThreadSafeFunction::New(
-                env, opts.Get("onFrame").As<Napi::Function>(), "MpvFrames", 0, 1
+            frame_tsfn_ = FrameTsfn::New(
+                env, opts.Get("onFrame").As<Napi::Function>(), "MpvFrames", 0, 1, this
             );
+            frame_tsfn_.Unref(env);
             has_frame_tsfn_ = true;
         }
     }
@@ -269,15 +298,29 @@ MpvPlayer::MpvPlayer(const Napi::CallbackInfo& info) : Napi::ObjectWrap<MpvPlaye
 }
 
 MpvPlayer::~MpvPlayer() {
-    ShutdownInternal();
+    ShutdownInternal(false);
 }
 
-void MpvPlayer::ShutdownInternal() {
+void MpvPlayer::OnEnvCleanup(void* arg) {
+    auto* self = static_cast<MpvPlayer*>(arg);
+    if (self) {
+        self->ShutdownInternal(true);
+    }
+}
+
+void MpvPlayer::ShutdownInternal(bool from_cleanup_hook) {
     bool expected = false;
     if (!destroyed_.compare_exchange_strong(expected, true)) {
         return;
     }
     alive_->store(false, std::memory_order_release);
+
+    if (has_cleanup_hook_) {
+        if (!from_cleanup_hook && env_) {
+            napi_remove_env_cleanup_hook(env_, &MpvPlayer::OnEnvCleanup, this);
+        }
+        has_cleanup_hook_ = false;
+    }
 
     if (render_thread_.joinable()) {
         vsync_pacer_.cancel();
@@ -296,10 +339,12 @@ void MpvPlayer::ShutdownInternal() {
     }
 
     if (has_event_tsfn_) {
+        event_tsfn_.Abort();
         event_tsfn_.Release();
         has_event_tsfn_ = false;
     }
     if (has_frame_tsfn_) {
+        frame_tsfn_.Abort();
         frame_tsfn_.Release();
         has_frame_tsfn_ = false;
     }
@@ -319,6 +364,92 @@ void MpvPlayer::SyncDisplayFpsFromMpv() {
     }
 }
 
+void MpvPlayer::CallEventJs(Napi::Env env, Napi::Function js_cb, MpvPlayer* ctx, EventDispatch* data) {
+    std::unique_ptr<EventDispatch> guard(data);
+    if (!env || !js_cb || js_cb.IsEmpty() || !guard || !guard->alive ||
+        !guard->alive->load(std::memory_order_acquire) || !ctx ||
+        ctx->destroyed_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (guard->is_wakeup) {
+        ctx->event_wakeup_pending_.store(false, std::memory_order_release);
+        ctx->DrainMpvEvents(env, js_cb);
+    } else {
+        Napi::Object payload = Napi::Object::New(env);
+        payload.Set("type", "log-message");
+        payload.Set("prefix", "electron-libmpv");
+        payload.Set("level", "error");
+        payload.Set("text", guard->err_msg);
+        js_cb.Call({ payload });
+    }
+}
+
+void MpvPlayer::CallFrameJs(Napi::Env env, Napi::Function js_cb, MpvPlayer* ctx, DispatchedFrame* data) {
+    std::unique_ptr<DispatchedFrame> guard(data);
+    if (!guard || !guard->alive || !guard->alive->load(std::memory_order_acquire) || !ctx ||
+        ctx->destroyed_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!env || !js_cb || js_cb.IsEmpty()) {
+        if (env) {
+            bool should_notify = false;
+            {
+                std::lock_guard<std::mutex> blk(ctx->backend_mutex_);
+                if (ctx->backend_ && guard->generation == ctx->surface_generation_.load(std::memory_order_acquire)) {
+                    ctx->backend_->releaseSlot(guard->frame.slot_id);
+                    should_notify = true;
+                }
+            }
+            if (should_notify) {
+                std::lock_guard<std::mutex> lock(ctx->render_mutex_);
+                if (ctx->render_redraw_pending_) {
+                    ctx->render_cv_.notify_one();
+                }
+            }
+        }
+        return;
+    }
+    if (guard->generation != ctx->surface_generation_.load(std::memory_order_acquire)) {
+        // Surface pool was resized or switched while this frame was queued; drop cleanly.
+        // ~DispatchedFrame() closes our duplicated NT handle / releases our retained IOSurface.
+        return;
+    }
+
+    const FrameDescriptor& f = guard->frame;
+    Napi::Object obj = Napi::Object::New(env);
+    obj.Set("slotId", Napi::Number::New(env, f.slot_id));
+    obj.Set("generation", Napi::Number::New(env, static_cast<double>(guard->generation)));
+    obj.Set("width", Napi::Number::New(env, f.width));
+    obj.Set("height", Napi::Number::New(env, f.height));
+    obj.Set("pixelFormat", Napi::String::New(env, f.pixel_format));
+    obj.Set("hdr", Napi::Boolean::New(env, f.hdr));
+    obj.Set("timestamp", Napi::Number::New(env, static_cast<double>(f.timestamp_us)));
+
+    if (f.type == FrameHandleType::WinNtHandle) {
+        obj.Set("kind", "sharedTexture");
+        Napi::Object handle = Napi::Object::New(env);
+        uintptr_t raw = f.nt_handle;
+        handle.Set("ntHandle", Napi::Buffer<uint8_t>::Copy(env, reinterpret_cast<const uint8_t*>(&raw), sizeof(uintptr_t)));
+        obj.Set("handle", handle);
+    } else if (f.type == FrameHandleType::MacIOSurface) {
+        obj.Set("kind", "sharedTexture");
+        Napi::Object handle = Napi::Object::New(env);
+        uintptr_t raw = f.io_surface;
+        handle.Set("ioSurface", Napi::Buffer<uint8_t>::Copy(env, reinterpret_cast<const uint8_t*>(&raw), sizeof(uintptr_t)));
+        obj.Set("handle", handle);
+    } else if (f.type == FrameHandleType::SoftwareRgba) {
+        obj.Set("kind", "software");
+        obj.Set("stride", Napi::Number::New(env, static_cast<double>(f.sw_stride)));
+        if (f.sw_ptr && f.sw_size > 0) {
+            obj.Set("buffer", Napi::Buffer<uint8_t>::Copy(env, f.sw_ptr, f.sw_size));
+        } else {
+            obj.Set("buffer", Napi::Buffer<uint8_t>::New(env, 0));
+        }
+    }
+
+    js_cb.Call({ obj });
+}
+
 void MpvPlayer::OnMpvWakeup(void* ctx) {
     auto* self = static_cast<MpvPlayer*>(ctx);
     if (!self || self->destroyed_.load(std::memory_order_acquire) || !self->has_event_tsfn_) return;
@@ -328,14 +459,11 @@ void MpvPlayer::OnMpvWakeup(void* ctx) {
         return;
     }
 
-    auto alive = self->alive_;
-    self->event_tsfn_.NonBlockingCall([self, alive](Napi::Env env, Napi::Function js_callback) {
-        if (!alive->load(std::memory_order_acquire)) return;
+    auto* ev = new EventDispatch{ true, {}, self->alive_ };
+    if (self->event_tsfn_.NonBlockingCall(ev) != napi_ok) {
+        delete ev;
         self->event_wakeup_pending_.store(false, std::memory_order_release);
-        if (!self->destroyed_.load(std::memory_order_acquire)) {
-            self->DrainMpvEvents(env, js_callback);
-        }
-    });
+    }
 }
 
 void MpvPlayer::DrainMpvEvents(Napi::Env env, Napi::Function js_callback) {
@@ -353,10 +481,12 @@ void MpvPlayer::DrainMpvEvents(Napi::Env env, Napi::Function js_callback) {
                 break;
 
             case MPV_EVENT_FILE_LOADED:
+                SyncDisplayFpsFromMpv();
                 payload.Set("type", "file-loaded");
                 break;
 
             case MPV_EVENT_PLAYBACK_RESTART:
+                SyncDisplayFpsFromMpv();
                 payload.Set("type", "playback-restart");
                 break;
 
@@ -371,6 +501,11 @@ void MpvPlayer::DrainMpvEvents(Napi::Env env, Napi::Function js_callback) {
             }
 
             case MPV_EVENT_PROPERTY_CHANGE: {
+                if (ev->reply_userdata == 2) {
+                    SyncDisplayFpsFromMpv();
+                    emit = false;
+                    break;
+                }
                 auto* prop = static_cast<mpv_event_property*>(ev->data);
                 if (!prop || !prop->name) {
                     emit = false;
@@ -435,6 +570,9 @@ void MpvPlayer::DrainMpvEvents(Napi::Env env, Napi::Function js_callback) {
 
         if (emit && js_callback && !js_callback.IsEmpty()) {
             js_callback.Call({ payload });
+            if (env.IsExceptionPending()) {
+                break;
+            }
         }
     }
 }
@@ -460,7 +598,10 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
             candidate->setPreferredAdapter(preferred_adapter_vendor_id_, preferred_adapter_device_id_);
             std::string candidate_err;
             if (candidate->init(api_, mpv_, &render_ctx_, candidate_err)) {
-                backend_ = std::move(candidate);
+                {
+                    std::lock_guard<std::mutex> blk(backend_mutex_);
+                    backend_ = std::move(candidate);
+                }
                 gpu_error.clear();
                 init_ok = true;
                 break;
@@ -477,11 +618,16 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
 
     if (!init_ok) {
         std::string sw_error;
-        backend_ = std::make_unique<SoftwareRenderBackend>();
-        if (backend_->init(api_, mpv_, &render_ctx_, sw_error)) {
+        auto sw = std::make_unique<SoftwareRenderBackend>();
+        if (sw->init(api_, mpv_, &render_ctx_, sw_error)) {
+            {
+                std::lock_guard<std::mutex> blk(backend_mutex_);
+                backend_ = std::move(sw);
+            }
             init_ok = true;
         } else {
             init_error = init_error.empty() ? sw_error : (init_error + " | SW fallback: " + sw_error);
+            std::lock_guard<std::mutex> blk(backend_mutex_);
             backend_.reset();
         }
     }
@@ -501,7 +647,14 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
                 std::string sw_err;
                 bool sw_recreated = false;
                 if (backend_->init(api_, mpv_, &render_ctx_, sw_err)) {
-                    backend_->ensureSurface(target_width_, target_height_, false, sw_recreated, sw_err);
+                    if (!backend_->ensureSurface(target_width_, target_height_, false, sw_recreated, sw_err)) {
+                        init_ok = false;
+                        init_error = surf_err + " | SW surface: " + sw_err;
+                        backend_->shutdown(api_, render_ctx_);
+                        render_ctx_ = nullptr;
+                        std::lock_guard<std::mutex> blk(backend_mutex_);
+                        backend_.reset();
+                    }
                 } else {
                     init_ok = false;
                     init_error = surf_err + " | SW fallback: " + sw_err;
@@ -556,7 +709,8 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
         {
             std::unique_lock<std::mutex> lock(render_mutex_);
             render_cv_.wait(lock, [this]() {
-                return render_stop_ || render_frame_pending_ || render_resize_pending_ || render_fallback_requested_;
+                return render_stop_ || render_frame_pending_ || render_resize_pending_ ||
+                       render_redraw_pending_ || render_fallback_requested_;
             });
 
             if (render_stop_) break;
@@ -572,6 +726,10 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
             if (render_resize_pending_) {
                 do_resize = true;
                 render_resize_pending_ = false;
+            }
+            if (render_redraw_pending_) {
+                force_redraw = true;
+                render_redraw_pending_ = false;
             }
             if (render_frame_pending_) {
                 do_frame = true;
@@ -595,7 +753,11 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
             std::string sw_err;
             if (sw_backend->init(api_, mpv_, &render_ctx_, sw_err)) {
                 bool sw_recreated = false;
-                sw_backend->ensureSurface(req_w, req_h, false, sw_recreated, sw_err);
+                if (!sw_backend->ensureSurface(req_w, req_h, false, sw_recreated, sw_err)) {
+                    sw_backend->shutdown(api_, render_ctx_);
+                    render_ctx_ = nullptr;
+                    break;
+                }
                 {
                     std::lock_guard<std::mutex> blk(backend_mutex_);
                     backend_ = std::move(sw_backend);
@@ -651,29 +813,36 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
 
         int slot = backend_->acquireFreeSlot();
         if (slot < 0) {
-            // All triple-buffer slots are held by Electron's GPU process; skip draw so audio stays locked.
-            int skip = 1;
-            mpv_render_param skip_params[] = {
-                { MPV_RENDER_PARAM_SKIP_RENDERING, &skip },
-                { MPV_RENDER_PARAM_INVALID, nullptr },
-            };
-            api_.render_context_render(render_ctx_, skip_params);
-            if (block_vsync) {
-                if (!vsync_pacer_.waitForNextTick(
-                        display_fps_.load(std::memory_order_acquire),
-                        render_mutex_,
-                        render_cv_,
-                        render_stop_
-                    )) {
-                    break;
+            if (has_update_frame) {
+                // All triple-buffer slots are held by Electron's GPU process; skip draw so audio stays locked.
+                int skip = 1;
+                mpv_render_param skip_params[] = {
+                    { MPV_RENDER_PARAM_SKIP_RENDERING, &skip },
+                    { MPV_RENDER_PARAM_INVALID, nullptr },
+                };
+                api_.render_context_render(render_ctx_, skip_params);
+                if (block_vsync) {
+                    if (!vsync_pacer_.waitForNextTick(
+                            display_fps_.load(std::memory_order_acquire),
+                            render_mutex_,
+                            render_cv_,
+                            render_stop_
+                        )) {
+                        break;
+                    }
                 }
+                api_.render_context_report_swap(render_ctx_);
             }
-            api_.render_context_report_swap(render_ctx_);
+            if (force_redraw) {
+                std::lock_guard<std::mutex> lock(render_mutex_);
+                render_redraw_pending_ = true;
+            }
             continue;
         }
 
         auto* dispatched = new DispatchedFrame();
         dispatched->generation = current_gen;
+        dispatched->alive = alive_;
 
         std::string render_err;
         if (!backend_->renderFrame(api_, render_ctx_, slot, dispatched->frame, render_err)) {
@@ -682,17 +851,14 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
             ++consecutive_render_errors;
             if (consecutive_render_errors >= kRenderErrorFallbackThreshold && backend_->supportsSharedTexture()) {
                 if (has_event_tsfn_ && !destroyed_.load(std::memory_order_acquire)) {
-                    std::string err_msg = "Repeated GPU renderFrame failures (" + render_err + "); switching to software fallback";
-                    auto alive = alive_;
-                    event_tsfn_.NonBlockingCall([alive, err_msg](Napi::Env env, Napi::Function js_callback) {
-                        if (!alive->load(std::memory_order_acquire) || !js_callback || js_callback.IsEmpty()) return;
-                        Napi::Object payload = Napi::Object::New(env);
-                        payload.Set("type", "log-message");
-                        payload.Set("prefix", "electron-libmpv");
-                        payload.Set("level", "error");
-                        payload.Set("text", err_msg);
-                        js_callback.Call({ payload });
-                    });
+                    auto* ev = new EventDispatch{
+                        false,
+                        "Repeated GPU renderFrame failures (" + render_err + "); switching to software fallback",
+                        alive_
+                    };
+                    if (event_tsfn_.NonBlockingCall(ev) != napi_ok) {
+                        delete ev;
+                    }
                 }
                 std::lock_guard<std::mutex> lock(render_mutex_);
                 render_fallback_requested_ = true;
@@ -701,21 +867,23 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
         }
         consecutive_render_errors = 0;
 
-        if (block_vsync) {
-            if (!vsync_pacer_.waitForNextTick(
-                    display_fps_.load(std::memory_order_acquire),
-                    render_mutex_,
-                    render_cv_,
-                    render_stop_
-                )) {
-                backend_->releaseSlot(slot);
-                delete dispatched;
-                break;
+        if (has_update_frame) {
+            if (block_vsync) {
+                if (!vsync_pacer_.waitForNextTick(
+                        display_fps_.load(std::memory_order_acquire),
+                        render_mutex_,
+                        render_cv_,
+                        render_stop_
+                    )) {
+                    backend_->releaseSlot(slot);
+                    delete dispatched;
+                    break;
+                }
+                auto now = std::chrono::steady_clock::now().time_since_epoch();
+                dispatched->frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
             }
-            auto now = std::chrono::steady_clock::now().time_since_epoch();
-            dispatched->frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+            api_.render_context_report_swap(render_ctx_);
         }
-        api_.render_context_report_swap(render_ctx_);
 
         if (!has_frame_tsfn_ || destroyed_.load(std::memory_order_acquire)) {
             backend_->releaseSlot(slot);
@@ -723,71 +891,7 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
             continue;
         }
 
-        auto alive = alive_;
-        napi_status status = frame_tsfn_.NonBlockingCall(
-            dispatched,
-            [this, alive](Napi::Env env, Napi::Function js_callback, DispatchedFrame* data) {
-                std::unique_ptr<DispatchedFrame> guard(data);
-                if (!alive->load(std::memory_order_acquire) || !js_callback || js_callback.IsEmpty()) {
-                    return;
-                }
-                if (guard->generation != surface_generation_.load(std::memory_order_acquire)) {
-                    // Surface pool was resized or switched while this frame was queued; drop cleanly.
-                    // ~DispatchedFrame() closes our duplicated NT handle / releases our retained IOSurface.
-                    return;
-                }
-
-                const FrameDescriptor& f = guard->frame;
-                Napi::Object obj = Napi::Object::New(env);
-                obj.Set("slotId", Napi::Number::New(env, f.slot_id));
-                obj.Set("generation", Napi::Number::New(env, static_cast<double>(guard->generation)));
-                obj.Set("width", Napi::Number::New(env, f.width));
-                obj.Set("height", Napi::Number::New(env, f.height));
-                obj.Set("pixelFormat", Napi::String::New(env, f.pixel_format));
-                obj.Set("hdr", Napi::Boolean::New(env, f.hdr));
-                obj.Set("timestamp", Napi::Number::New(env, static_cast<double>(f.timestamp_us)));
-
-                if (f.type == FrameHandleType::WinNtHandle) {
-                    obj.Set("kind", "sharedTexture");
-                    Napi::Object handle = Napi::Object::New(env);
-                    uintptr_t raw = f.nt_handle;
-                    handle.Set("ntHandle", Napi::Buffer<uint8_t>::Copy(env, reinterpret_cast<const uint8_t*>(&raw), sizeof(uintptr_t)));
-                    obj.Set("handle", handle);
-                } else if (f.type == FrameHandleType::MacIOSurface) {
-                    obj.Set("kind", "sharedTexture");
-                    Napi::Object handle = Napi::Object::New(env);
-                    uintptr_t raw = f.io_surface;
-                    handle.Set("ioSurface", Napi::Buffer<uint8_t>::Copy(env, reinterpret_cast<const uint8_t*>(&raw), sizeof(uintptr_t)));
-                    obj.Set("handle", handle);
-                } else if (f.type == FrameHandleType::LinuxNativePixmap) {
-                    obj.Set("kind", "sharedTexture");
-                    Napi::Object plane = Napi::Object::New(env);
-                    plane.Set("stride", Napi::Number::New(env, f.stride));
-                    plane.Set("offset", Napi::Number::New(env, static_cast<double>(f.offset)));
-                    plane.Set("size", Napi::Number::New(env, static_cast<double>(f.size)));
-                    plane.Set("fd", Napi::Number::New(env, f.dmabuf_fd));
-
-                    Napi::Array planes = Napi::Array::New(env, 1);
-                    planes.Set(static_cast<uint32_t>(0), plane);
-
-                    Napi::Object pixmap = Napi::Object::New(env);
-                    pixmap.Set("planes", planes);
-                    // Electron parses modifier with base::StringToUint64 (base-10 decimal).
-                    pixmap.Set("modifier", Napi::String::New(env, std::to_string(f.modifier)));
-                    pixmap.Set("supportsZeroCopyWebGpuImport", Napi::Boolean::New(env, f.supports_zero_copy_webgpu));
-
-                    Napi::Object handle = Napi::Object::New(env);
-                    handle.Set("nativePixmap", pixmap);
-                    obj.Set("handle", handle);
-                } else if (f.type == FrameHandleType::SoftwareRgba) {
-                    obj.Set("kind", "software");
-                    obj.Set("stride", Napi::Number::New(env, static_cast<double>(f.sw_stride)));
-                    obj.Set("buffer", Napi::Buffer<uint8_t>::Copy(env, f.sw_pixels.data(), f.sw_pixels.size()));
-                }
-
-                js_callback.Call({ obj });
-            }
-        );
+        napi_status status = frame_tsfn_.NonBlockingCall(dispatched);
 
         if (status != napi_ok) {
             backend_->releaseSlot(slot);
@@ -814,10 +918,26 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Object result = Napi::Object::New(env);
 
+    if (destroyed_.load(std::memory_order_acquire)) {
+        result.Set("ok", false);
+        result.Set("error", "Player destroyed");
+        return result;
+    }
+
     if (initialized_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(render_mutex_);
         result.Set("ok", true);
         result.Set("backend", backend_name_);
+        result.Set("sharedTexture", backend_shared_texture_);
+        result.Set("hdrSupported", backend_hdr_supported_);
+        result.Set("adapterVendorId", Napi::Number::New(env, backend_adapter_vendor_id_));
+        result.Set("adapterDeviceId", Napi::Number::New(env, backend_adapter_device_id_));
+        result.Set("adapterDescription", backend_adapter_description_);
+        result.Set("crossAdapterBridge", backend_cross_adapter_bridge_);
+        result.Set("libmpvPath", api_.loaded_path);
+        if (!gpu_init_error_.empty()) {
+            result.Set("gpuError", gpu_init_error_);
+        }
         return result;
     }
 
@@ -831,10 +951,16 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
     if (info.Length() > 0 && info[0].IsObject()) {
         Napi::Object opts = info[0].As<Napi::Object>();
         if (opts.Has("width") && opts.Get("width").IsNumber()) {
-            target_width_ = std::max(16, opts.Get("width").As<Napi::Number>().Int32Value());
+            double d = opts.Get("width").As<Napi::Number>().DoubleValue();
+            if (std::isfinite(d)) {
+                target_width_ = std::clamp(static_cast<int>(std::lround(d)), 16, kMaxSurfaceDim);
+            }
         }
         if (opts.Has("height") && opts.Get("height").IsNumber()) {
-            target_height_ = std::max(16, opts.Get("height").As<Napi::Number>().Int32Value());
+            double d = opts.Get("height").As<Napi::Number>().DoubleValue();
+            if (std::isfinite(d)) {
+                target_height_ = std::clamp(static_cast<int>(std::lround(d)), 16, kMaxSurfaceDim);
+            }
         }
         if (opts.Has("hdr") && opts.Get("hdr").IsBoolean()) {
             target_hdr_ = opts.Get("hdr").As<Napi::Boolean>().Value();
@@ -860,8 +986,8 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
 
     // Core embedded rendering, streaming resilience, and fast GPU-friendly defaults
     // for smooth 4K 10-bit HDR (set BEFORE user mpv.conf so users can override).
-    api_.set_option_string(mpv_, "title", "Stremio Enhanced");
-    api_.set_option_string(mpv_, "audio-client-name", "Stremio Enhanced");
+    api_.set_option_string(mpv_, "title", app_name_.c_str());
+    api_.set_option_string(mpv_, "audio-client-name", app_name_.c_str());
     api_.set_option_string(mpv_, "video-timing-offset", "0");
     api_.set_option_string(mpv_, "video-sync", "audio");
     api_.set_option_string(mpv_, "hwdec", "auto-safe");
@@ -909,6 +1035,7 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
     }
 
     SyncDisplayFpsFromMpv();
+    api_.observe_property(mpv_, 2, "display-fps-override", MPV_FORMAT_DOUBLE);
     api_.request_log_messages(mpv_, "warn");
     api_.set_wakeup_callback(mpv_, &MpvPlayer::OnMpvWakeup, this);
 
@@ -950,12 +1077,20 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
 
 Napi::Value MpvPlayer::Resize(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!initialized_.load(std::memory_order_acquire) || info.Length() < 2) {
+    if (destroyed_.load(std::memory_order_acquire) || !initialized_.load(std::memory_order_acquire) || info.Length() < 2) {
         return env.Undefined();
     }
 
-    int w = std::max(16, info[0].As<Napi::Number>().Int32Value());
-    int h = std::max(16, info[1].As<Napi::Number>().Int32Value());
+    if (!info[0].IsNumber() || !info[1].IsNumber()) {
+        return env.Undefined();
+    }
+    double wd = info[0].As<Napi::Number>().DoubleValue();
+    double hd = info[1].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(wd) || !std::isfinite(hd)) {
+        return env.Undefined();
+    }
+    int w = std::clamp(static_cast<int>(std::lround(wd)), 16, kMaxSurfaceDim);
+    int h = std::clamp(static_cast<int>(std::lround(hd)), 16, kMaxSurfaceDim);
     bool has_hdr = (info.Length() >= 3 && info[2].IsBoolean());
     bool req_hdr = has_hdr ? info[2].As<Napi::Boolean>().Value() : false;
 
@@ -976,23 +1111,48 @@ Napi::Value MpvPlayer::Resize(const Napi::CallbackInfo& info) {
 
 Napi::Value MpvPlayer::ReleaseFrame(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (info.Length() < 1) return env.Undefined();
+    if (destroyed_.load(std::memory_order_acquire) || !initialized_.load(std::memory_order_acquire) || info.Length() < 1) {
+        return env.Undefined();
+    }
 
-    int slot = info[0].As<Napi::Number>().Int32Value();
-    uint64_t gen = (info.Length() >= 2 && info[1].IsNumber())
-        ? static_cast<uint64_t>(info[1].As<Napi::Number>().Int64Value())
-        : surface_generation_.load(std::memory_order_acquire);
+    if (!info[0].IsNumber()) {
+        return env.Undefined();
+    }
+    double slot_d = info[0].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(slot_d)) {
+        return env.Undefined();
+    }
+    int slot = static_cast<int>(slot_d);
+    uint64_t gen = surface_generation_.load(std::memory_order_acquire);
+    if (info.Length() >= 2 && info[1].IsNumber()) {
+        double gen_d = info[1].As<Napi::Number>().DoubleValue();
+        if (std::isfinite(gen_d) && gen_d >= 0.0) {
+            gen = static_cast<uint64_t>(gen_d);
+        } else {
+            return env.Undefined();
+        }
+    }
 
-    std::lock_guard<std::mutex> blk(backend_mutex_);
-    if (backend_ && gen == surface_generation_.load(std::memory_order_acquire)) {
-        backend_->releaseSlot(slot);
+    bool released = false;
+    {
+        std::lock_guard<std::mutex> blk(backend_mutex_);
+        if (backend_ && gen == surface_generation_.load(std::memory_order_acquire)) {
+            backend_->releaseSlot(slot);
+            released = true;
+        }
+    }
+    if (released) {
+        std::lock_guard<std::mutex> lock(render_mutex_);
+        if (render_redraw_pending_) {
+            render_cv_.notify_one();
+        }
     }
     return env.Undefined();
 }
 
 Napi::Value MpvPlayer::EnableSoftwareFallback(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!initialized_.load(std::memory_order_acquire)) return Napi::Boolean::New(env, false);
+    if (destroyed_.load(std::memory_order_acquire) || !initialized_.load(std::memory_order_acquire)) return Napi::Boolean::New(env, false);
 
     {
         std::lock_guard<std::mutex> lock(render_mutex_);
@@ -1004,7 +1164,7 @@ Napi::Value MpvPlayer::EnableSoftwareFallback(const Napi::CallbackInfo& info) {
 
 Napi::Value MpvPlayer::Command(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!mpv_ || !api_.loaded || info.Length() == 0) return Napi::Number::New(env, -1);
+    if (destroyed_.load(std::memory_order_acquire) || !mpv_ || !api_.loaded || info.Length() == 0) return Napi::Number::New(env, -1);
 
     std::vector<std::string> args_str;
     args_str.reserve(info.Length());
@@ -1023,7 +1183,7 @@ Napi::Value MpvPlayer::Command(const Napi::CallbackInfo& info) {
 
 Napi::Value MpvPlayer::SetProperty(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!mpv_ || !api_.loaded || info.Length() < 2) return Napi::Number::New(env, -1);
+    if (destroyed_.load(std::memory_order_acquire) || !mpv_ || !api_.loaded || info.Length() < 2) return Napi::Number::New(env, -1);
 
     std::string name = info[0].ToString().Utf8Value();
     Napi::Value val = info[1];
@@ -1064,7 +1224,7 @@ Napi::Value MpvPlayer::SetProperty(const Napi::CallbackInfo& info) {
 
 Napi::Value MpvPlayer::GetProperty(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!mpv_ || !api_.loaded || info.Length() < 1) return env.Null();
+    if (destroyed_.load(std::memory_order_acquire) || !mpv_ || !api_.loaded || info.Length() < 1) return env.Null();
 
     std::string name = info[0].ToString().Utf8Value();
     std::string fmt = (info.Length() >= 2 && info[1].IsString())
@@ -1090,7 +1250,7 @@ Napi::Value MpvPlayer::GetProperty(const Napi::CallbackInfo& info) {
 
 Napi::Value MpvPlayer::ObserveProperty(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!mpv_ || !api_.loaded || info.Length() < 1) return Napi::Number::New(env, -1);
+    if (destroyed_.load(std::memory_order_acquire) || !mpv_ || !api_.loaded || info.Length() < 1) return Napi::Number::New(env, -1);
 
     std::string name = info[0].ToString().Utf8Value();
     std::string fmt = (info.Length() >= 2 && info[1].IsString())
@@ -1103,7 +1263,7 @@ Napi::Value MpvPlayer::ObserveProperty(const Napi::CallbackInfo& info) {
 
 Napi::Value MpvPlayer::UnobserveAll(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!mpv_ || !api_.loaded) return Napi::Number::New(env, -1);
+    if (destroyed_.load(std::memory_order_acquire) || !mpv_ || !api_.loaded) return Napi::Number::New(env, -1);
     return Napi::Number::New(env, api_.unobserve_property(mpv_, 1));
 }
 

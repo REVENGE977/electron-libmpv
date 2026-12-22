@@ -10,6 +10,7 @@
 #include <OpenGL/gl3.h>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -23,6 +24,11 @@ constexpr uint32_t kPixelFmt64RGBAHalf = 0x52476841U; // 'RGhA'
 
 class MacIOSurfaceBackend final : public RenderBackend {
 public:
+    ~MacIOSurfaceBackend() override {
+        destroySurfaces();
+        cleanupContext();
+    }
+
     const char* name() const override { return "cgl-iosurface"; }
     bool supportsSharedTexture() const override { return true; }
     bool supportsHdr() const override { return hdr_supported_; }
@@ -76,14 +82,24 @@ public:
             this
         };
         char api_type[] = MPV_RENDER_API_TYPE_OPENGL;
+        int advanced = 1;
 
         mpv_render_param params[] = {
             { MPV_RENDER_PARAM_API_TYPE, api_type },
             { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+            { MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced },
             { MPV_RENDER_PARAM_INVALID, nullptr },
         };
 
         int err = api.render_context_create(out_ctx, mpv, params);
+        if (err == MPV_ERROR_INVALID_PARAMETER || err == MPV_ERROR_NOT_IMPLEMENTED) {
+            mpv_render_param legacy_params[] = {
+                { MPV_RENDER_PARAM_API_TYPE, api_type },
+                { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+                { MPV_RENDER_PARAM_INVALID, nullptr },
+            };
+            err = api.render_context_create(out_ctx, mpv, legacy_params);
+        }
         if (err < 0) {
             out_error = std::string("mpv_render_context_create (macOS CGL) failed: ") + api.error_string(err);
             cleanupContext();
@@ -95,8 +111,8 @@ public:
     }
 
     bool ensureSurface(int width, int height, bool hdr, bool& out_recreated, std::string& out_error) override {
-        width = width < 16 ? 16 : width;
-        height = height < 16 ? 16 : height;
+        width = std::clamp(width, 16, kMaxSurfaceDim);
+        height = std::clamp(height, 16, kMaxSurfaceDim);
         bool use_hdr = hdr && hdr_supported_;
 
         if (width == width_ && height == height_ && use_hdr == hdr_active_ && surfaces_ready_) {
@@ -173,7 +189,7 @@ public:
             return false;
         }
 
-        glFinish();
+        glFlush();
 
         // Retain IOSurface per dispatched frame so a concurrent resize/destroySurfaces()
         // can never free the IOSurfaceRef before Electron's main thread calls importSharedTexture().
@@ -227,8 +243,12 @@ private:
 
     bool createSlot(SurfaceSlot& slot, int w, int h, bool hdr, std::string& out_error) {
         int bpe = hdr ? 8 : 4;
-        int bytes_per_row = static_cast<int>(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, static_cast<size_t>(w) * bpe));
-        int alloc_size = bytes_per_row * h;
+        int64_t bytes_per_row = static_cast<int64_t>(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, static_cast<size_t>(w) * static_cast<size_t>(bpe)));
+        int64_t alloc_size = bytes_per_row * static_cast<int64_t>(h);
+        if (bytes_per_row <= 0 || alloc_size <= 0) {
+            out_error = "Invalid IOSurface allocation size";
+            return false;
+        }
         int32_t pix_fmt = static_cast<int32_t>(hdr ? kPixelFmt64RGBAHalf : kPixelFmt32BGRA);
 
         CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
@@ -246,12 +266,19 @@ private:
                 CFRelease(num);
             }
         };
+        auto putInt64 = [&](CFStringRef key, int64_t value) {
+            CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &value);
+            if (num) {
+                CFDictionarySetValue(dict, key, num);
+                CFRelease(num);
+            }
+        };
 
         putInt(kIOSurfaceWidth, w);
         putInt(kIOSurfaceHeight, h);
         putInt(kIOSurfaceBytesPerElement, bpe);
-        putInt(kIOSurfaceBytesPerRow, bytes_per_row);
-        putInt(kIOSurfaceAllocSize, alloc_size);
+        putInt64(kIOSurfaceBytesPerRow, bytes_per_row);
+        putInt64(kIOSurfaceAllocSize, alloc_size);
         putInt(kIOSurfacePixelFormat, pix_fmt);
 
         slot.surface = IOSurfaceCreate(dict);

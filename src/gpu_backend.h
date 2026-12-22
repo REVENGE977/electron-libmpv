@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,7 @@
 namespace electron_mpv {
 
 constexpr int kSurfacePoolSize = 3;
+constexpr int kMaxSurfaceDim = 16384;
 
 enum class FrameHandleType {
     None = 0,
@@ -43,9 +45,11 @@ struct FrameDescriptor {
     uint64_t modifier = 0;
     bool supports_zero_copy_webgpu = false;
 
-    // Software fallback pixels
-    std::vector<uint8_t> sw_pixels;
+    // Software fallback pixels (zero-copy reference to pre-allocated 64-byte-aligned slot pool)
+    const uint8_t* sw_ptr = nullptr;
+    size_t sw_size = 0;
     size_t sw_stride = 0;
+    std::shared_ptr<void> sw_owner;
 };
 
 class RenderBackend {

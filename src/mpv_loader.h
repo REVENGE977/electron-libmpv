@@ -1,9 +1,11 @@
 #pragma once
 
-#include <string>
-#include <vector>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "mpv/client.h"
 #include "mpv/render.h"
@@ -111,6 +113,18 @@ struct MpvApi {
     bool load(const std::string& custom_path = "") {
         if (loaded) return true;
 
+        static std::mutex cache_mutex;
+        static std::unordered_map<std::string, MpvApi> api_cache;
+
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex);
+            auto it = api_cache.find(custom_path);
+            if (it != api_cache.end()) {
+                *this = it->second;
+                return true;
+            }
+        }
+
 #ifdef _WIN32
         std::vector<std::wstring> candidates;
         if (!custom_path.empty()) {
@@ -132,12 +146,37 @@ struct MpvApi {
         candidates.push_back(L"mpv-2.dll");
         candidates.push_back(L"mpv-1.dll");
 
+        constexpr DWORD kSafeBareFlags =
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+            LOAD_LIBRARY_SEARCH_SYSTEM32 |
+            LOAD_LIBRARY_SEARCH_USER_DIRS;
+
         for (const auto& candidate : candidates) {
             if (candidate.empty()) continue;
-            lib_handle = LoadLibraryW(candidate.c_str());
-            if (lib_handle) {
-                loaded_path = wideToUtf8(candidate);
-                break;
+            bool has_sep = candidate.find_first_of(L"\\/") != std::wstring::npos;
+            if (has_sep) {
+                lib_handle = LoadLibraryExW(candidate.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                if (lib_handle) {
+                    loaded_path = wideToUtf8(candidate);
+                    break;
+                }
+            } else {
+                lib_handle = LoadLibraryExW(candidate.c_str(), nullptr, kSafeBareFlags);
+                if (lib_handle) {
+                    loaded_path = wideToUtf8(candidate);
+                    break;
+                }
+                // Check PATH explicitly via SearchPathW without searching an untrusted CWD.
+                std::wstring resolved(32768, L'\0');
+                DWORD len = SearchPathW(nullptr, candidate.c_str(), nullptr, static_cast<DWORD>(resolved.size()), &resolved[0], nullptr);
+                if (len > 0 && len < resolved.size()) {
+                    resolved.resize(len);
+                    lib_handle = LoadLibraryExW(resolved.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if (lib_handle) {
+                        loaded_path = wideToUtf8(resolved);
+                        break;
+                    }
+                }
             }
         }
 #else
@@ -243,6 +282,10 @@ struct MpvApi {
         }
 
         loaded = true;
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex);
+            api_cache.emplace(custom_path, *this);
+        }
         return true;
     }
 };

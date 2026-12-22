@@ -34,6 +34,7 @@ enum MsgType : uint32_t {
     EVT_MPV_EVENT = 105,
     EVT_GET_PROP_RESULT = 106,
     EVT_BACKEND_UPDATE = 107,
+    EVT_SW_POOL = 108,
 };
 
 enum PropValType : uint8_t {
@@ -62,6 +63,8 @@ struct FrameHeader {
 
 class Writer {
 public:
+    explicit Writer(size_t reserve_bytes = 64) { buf_.reserve(reserve_bytes); }
+
     void u8(uint8_t v) { buf_.push_back(v); }
     void u32(uint32_t v) { append(&v, sizeof(v)); }
     void i32(int32_t v) { append(&v, sizeof(v)); }
@@ -125,25 +128,44 @@ private:
     size_t pos_;
 };
 
-inline bool SendMessage(int sock, uint32_t type, const std::vector<uint8_t>& payload, const std::vector<int>& fds = {}) {
+inline bool SendMessage(int sock, uint32_t type, const std::vector<uint8_t>& payload, const std::vector<int>& fds = {}, int extra_flags = 0) {
     FrameHeader hdr{ type, static_cast<uint32_t>(payload.size()) };
 
-    // Send header (with optional SCM_RIGHTS FDs attached to the header bytes).
-    size_t hdr_sent = 0;
+    // Send header + payload in a single sendmsg() using a 2-element iovec.
+    // Attach SCM_RIGHTS FDs only on the first iteration (first byte of FrameHeader).
+    const uint8_t* hdr_ptr = reinterpret_cast<const uint8_t*>(&hdr);
+    size_t hdr_rem = sizeof(hdr);
+    const uint8_t* pay_ptr = payload.data();
+    size_t pay_rem = payload.size();
     bool sent_fds = fds.empty();
-    while (hdr_sent < sizeof(hdr)) {
-        struct msghdr msg = {};
-        struct iovec iov = {
-            reinterpret_cast<uint8_t*>(&hdr) + hdr_sent,
-            sizeof(hdr) - hdr_sent
-        };
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
 
-        std::vector<char> cmsg_buf;
+    std::vector<char> cmsg_buf;
+    if (!sent_fds) {
+        size_t fd_bytes = fds.size() * sizeof(int);
+        cmsg_buf.resize(CMSG_SPACE(fd_bytes));
+    }
+
+    while (hdr_rem > 0 || pay_rem > 0) {
+        struct msghdr msg = {};
+        struct iovec iov[2];
+        size_t iovcnt = 0;
+
+        if (hdr_rem > 0) {
+            iov[iovcnt].iov_base = const_cast<uint8_t*>(hdr_ptr);
+            iov[iovcnt].iov_len = hdr_rem;
+            ++iovcnt;
+        }
+        if (pay_rem > 0) {
+            iov[iovcnt].iov_base = const_cast<uint8_t*>(pay_ptr);
+            iov[iovcnt].iov_len = pay_rem;
+            ++iovcnt;
+        }
+
+        msg.msg_iov = iov;
+        msg.msg_iovlen = iovcnt;
+
         if (!sent_fds) {
             size_t fd_bytes = fds.size() * sizeof(int);
-            cmsg_buf.resize(CMSG_SPACE(fd_bytes));
             msg.msg_control = cmsg_buf.data();
             msg.msg_controllen = cmsg_buf.size();
             struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
@@ -153,26 +175,26 @@ inline bool SendMessage(int sock, uint32_t type, const std::vector<uint8_t>& pay
             std::memcpy(CMSG_DATA(cmsg), fds.data(), fd_bytes);
         }
 
-        ssize_t n = sendmsg(sock, &msg, MSG_NOSIGNAL);
+        ssize_t n = sendmsg(sock, &msg, MSG_NOSIGNAL | extra_flags);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
         }
         if (n == 0) return false;
-        hdr_sent += static_cast<size_t>(n);
-        sent_fds = true;
-    }
 
-    // Send payload bytes.
-    size_t sent = 0;
-    while (sent < payload.size()) {
-        ssize_t n = send(sock, payload.data() + sent, payload.size() - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
+        size_t written = static_cast<size_t>(n);
+        if (hdr_rem > 0) {
+            size_t take = written < hdr_rem ? written : hdr_rem;
+            hdr_ptr += take;
+            hdr_rem -= take;
+            written -= take;
         }
-        if (n == 0) return false;
-        sent += static_cast<size_t>(n);
+        if (written > 0 && pay_rem > 0) {
+            size_t take = written < pay_rem ? written : pay_rem;
+            pay_ptr += take;
+            pay_rem -= take;
+        }
+        sent_fds = true;
     }
     return true;
 }
@@ -197,9 +219,15 @@ inline bool RecvMessage(int sock, uint32_t& out_type, std::vector<uint8_t>& out_
         ssize_t n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
         if (n < 0) {
             if (errno == EINTR) continue;
+            for (int fd : out_fds) close(fd);
+            out_fds.clear();
             return false;
         }
-        if (n == 0) return false;
+        if (n == 0) {
+            for (int fd : out_fds) close(fd);
+            out_fds.clear();
+            return false;
+        }
 
         for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
             if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
@@ -210,6 +238,11 @@ inline bool RecvMessage(int sock, uint32_t& out_type, std::vector<uint8_t>& out_
                     out_fds.push_back(received[i]);
                 }
             }
+        }
+        if ((msg.msg_flags & MSG_CTRUNC) != 0) {
+            for (int fd : out_fds) close(fd);
+            out_fds.clear();
+            return false;
         }
         hdr_got += static_cast<size_t>(n);
     }

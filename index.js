@@ -4,13 +4,21 @@ const path = require("path");
 const binaryPath = path.join(__dirname, "build", "Release", "electron-libmpv.node");
 const { MpvPlayer } = require(binaryPath);
 
+const MAX_SURFACE_DIM = 16384;
+
+function clampDim(val, fallback) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+    return Math.min(MAX_SURFACE_DIM, Math.max(16, Math.round(val)));
+}
+
 class Mpv {
     constructor(options = {}) {
         this.player = new MpvPlayer({
             libmpvPath: options.libmpvPath || "",
             configPath: options.configPath || "",
-            width: options.width || 1280,
-            height: options.height || 720,
+            appName: (typeof options.appName === "string" && options.appName.length > 0) ? options.appName : "electron-libmpv",
+            width: clampDim(options.width, 1280),
+            height: clampDim(options.height, 720),
             onEvent: options.onEvent || (() => {}),
             onFrame: options.onFrame || (() => {}),
         });
@@ -19,8 +27,8 @@ class Mpv {
     initialize(options = {}) {
         if (!this.player) return { ok: false, error: "Player destroyed" };
         const initOpts = {
-            width: Math.round(options.width || 1280),
-            height: Math.round(options.height || 720),
+            width: clampDim(options.width, 1280),
+            height: clampDim(options.height, 720),
             hdr: Boolean(options.hdr),
             preferGpu: options.preferGpu !== false,
         };
@@ -35,16 +43,23 @@ class Mpv {
 
     resize(width, height, hdr) {
         if (!this.player) return;
+        if (typeof width !== "number" || !Number.isFinite(width) ||
+            typeof height !== "number" || !Number.isFinite(height)) {
+            return;
+        }
+        const w = clampDim(width, 16);
+        const h = clampDim(height, 16);
         if (typeof hdr === "boolean") {
-            this.player.resize(Math.round(width), Math.round(height), hdr);
+            this.player.resize(w, h, hdr);
         } else {
-            this.player.resize(Math.round(width), Math.round(height));
+            this.player.resize(w, h);
         }
     }
 
     releaseFrame(slotId, generation) {
         if (!this.player) return;
-        if (typeof generation === "number") {
+        if (typeof slotId !== "number" || !Number.isFinite(slotId)) return;
+        if (typeof generation === "number" && Number.isFinite(generation)) {
             this.player.releaseFrame(slotId, generation);
         } else {
             this.player.releaseFrame(slotId);

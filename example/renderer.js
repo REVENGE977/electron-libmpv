@@ -12,18 +12,18 @@ const openFileBtn = document.getElementById("open-file-btn");
 
 let isUserDragging = false; 
 let isFileLoaded = false;
-let isAttached = false;
+let isInitialized = false;
 let resizeDebounceTimeout = null;
 
 ipcRenderer.on("mpv-event", () => updateTimelineMetrics());
 
 const syncVideoGeometry = () => {
-	if (!isAttached || !placeholder) return;
+	if (!isInitialized || !placeholder) return;
 	
 	clearTimeout(resizeDebounceTimeout);
 	resizeDebounceTimeout = setTimeout(() => {
 		const rect = placeholder.getBoundingClientRect();
-		ipcRenderer.send("mpv-resize", rect.left, rect.top, rect.width, rect.height);
+		ipcRenderer.send("mpv-resize", rect.width, rect.height);
 	}, 100);
 };
 
@@ -85,8 +85,8 @@ togglePlayBtn.addEventListener("click", () => {
 	if (!isFileLoaded) {
 		const rect = placeholder.getBoundingClientRect();
 		
-		ipcRenderer.sendSync("mpv-attach", rect.left, rect.top, rect.width, rect.height);
-		isAttached = true;
+		ipcRenderer.sendSync("mpv-init", rect.width, rect.height);
+		isInitialized = true;
 		
 		ipcRenderer.send("mpv-command", "loadfile", path.join(__dirname, "tos.mkv"));
 		ipcRenderer.send("mpv-set-property", "pause", "no");
@@ -115,8 +115,8 @@ openFileBtn.addEventListener("click", async () => {
 		
 		const rect = placeholder.getBoundingClientRect();
 		
-		ipcRenderer.send("mpv-attach", rect.left, rect.top, rect.width, rect.height);
-		isAttached = true;
+		ipcRenderer.sendSync("mpv-init", rect.width, rect.height);
+		isInitialized = true;
 		
 		ipcRenderer.send("mpv-command", "loadfile", selectedFile);
 		ipcRenderer.send("mpv-set-property", "pause", "no");

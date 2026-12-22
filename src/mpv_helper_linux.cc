@@ -17,6 +17,8 @@
 #include <vector>
 
 #include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "mpv_loader.h"
@@ -106,7 +108,14 @@ mpv_format ParseObserveFormat(const std::string& fmt) {
 
 class HelperApp {
 public:
-    explicit HelperApp(int sock_fd) : sock_fd_(sock_fd) {}
+    explicit HelperApp(int sock_fd) : sock_fd_(sock_fd) {
+        if (sock_fd_ >= 0) {
+            struct timeval snd_tv = {};
+            snd_tv.tv_sec = 2;
+            snd_tv.tv_usec = 0;
+            setsockopt(sock_fd_, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+        }
+    }
 
     ~HelperApp() {
         shutdown();
@@ -206,10 +215,12 @@ private:
                     break;
 
                 case MPV_EVENT_FILE_LOADED:
+                    syncDisplayFpsFromMpv();
                     w.u8(MEVT_FILE_LOADED);
                     break;
 
                 case MPV_EVENT_PLAYBACK_RESTART:
+                    syncDisplayFpsFromMpv();
                     w.u8(MEVT_PLAYBACK_RESTART);
                     break;
 
@@ -227,6 +238,11 @@ private:
                 }
 
                 case MPV_EVENT_PROPERTY_CHANGE: {
+                    if (ev->reply_userdata == 2) {
+                        syncDisplayFpsFromMpv();
+                        emit = false;
+                        break;
+                    }
                     auto* prop = static_cast<mpv_event_property*>(ev->data);
                     if (!prop || !prop->name) {
                         emit = false;
@@ -303,16 +319,39 @@ private:
         }
     }
 
+    void publishSwPool(SoftwareRenderBackend* sw, uint64_t generation) {
+        if (!sw || !sw->usesMemfd()) return;
+        Writer w;
+        w.u64(generation);
+        w.i32(sw->currentWidth());
+        w.i32(sw->currentHeight());
+        w.u64(static_cast<uint64_t>(sw->currentStride()));
+        w.u64(static_cast<uint64_t>(sw->currentSlotSize()));
+        w.u32(static_cast<uint32_t>(kSurfacePoolSize));
+
+        std::vector<int> fds;
+        fds.reserve(kSurfacePoolSize);
+        for (int i = 0; i < kSurfacePoolSize; ++i) {
+            int fd = sw->getMemfd(i);
+            if (fd < 0) return;
+            fds.push_back(fd);
+        }
+        sendMsg(EVT_SW_POOL, w, fds);
+    }
+
     void renderThreadMain(bool prefer_gpu) {
         std::string init_error;
         std::string gpu_error;
         bool init_ok = false;
         LinuxDmaBufBackend* gpu_ptr = nullptr;
+        SoftwareRenderBackend* sw_ptr = nullptr;
 
         if (prefer_gpu) {
             auto gpu = std::make_unique<LinuxDmaBufBackend>();
+            gpu->setPreferredAdapter(preferred_adapter_vendor_id_, preferred_adapter_device_id_);
             if (gpu->init(api_, mpv_, &render_ctx_, gpu_error)) {
                 gpu_ptr = gpu.get();
+                std::lock_guard<std::mutex> blk(backend_mutex_);
                 backend_ = std::move(gpu);
                 init_ok = true;
             } else {
@@ -322,11 +361,15 @@ private:
 
         if (!init_ok) {
             std::string sw_error;
-            backend_ = std::make_unique<SoftwareRenderBackend>();
-            if (backend_->init(api_, mpv_, &render_ctx_, sw_error)) {
+            auto sw = std::make_unique<SoftwareRenderBackend>();
+            if (sw->init(api_, mpv_, &render_ctx_, sw_error)) {
+                sw_ptr = sw.get();
+                std::lock_guard<std::mutex> blk(backend_mutex_);
+                backend_ = std::move(sw);
                 init_ok = true;
             } else {
                 init_error = init_error.empty() ? sw_error : (init_error + " | SW fallback: " + sw_error);
+                std::lock_guard<std::mutex> blk(backend_mutex_);
                 backend_.reset();
             }
         }
@@ -340,14 +383,22 @@ private:
                     backend_->shutdown(api_, render_ctx_);
                     render_ctx_ = nullptr;
                     gpu_ptr = nullptr;
-                    {
-                        std::lock_guard<std::mutex> blk(backend_mutex_);
-                        backend_ = std::make_unique<SoftwareRenderBackend>();
-                    }
+                    auto sw = std::make_unique<SoftwareRenderBackend>();
                     std::string sw_err;
                     bool sw_recreated = false;
-                    if (backend_->init(api_, mpv_, &render_ctx_, sw_err)) {
-                        backend_->ensureSurface(target_width_, target_height_, false, sw_recreated, sw_err);
+                    if (sw->init(api_, mpv_, &render_ctx_, sw_err)) {
+                        if (!sw->ensureSurface(target_width_, target_height_, false, sw_recreated, sw_err)) {
+                            sw->shutdown(api_, render_ctx_);
+                            render_ctx_ = nullptr;
+                            init_ok = false;
+                            init_error = surf_err + " | SW surface: " + sw_err;
+                            std::lock_guard<std::mutex> blk(backend_mutex_);
+                            backend_.reset();
+                        } else {
+                            sw_ptr = sw.get();
+                            std::lock_guard<std::mutex> blk(backend_mutex_);
+                            backend_ = std::move(sw);
+                        }
                     } else {
                         init_ok = false;
                         init_error = surf_err + " | SW fallback: " + sw_err;
@@ -363,6 +414,8 @@ private:
 
         if (init_ok && gpu_ptr) {
             publishSurfacePool(gpu_ptr, surface_generation_.load(std::memory_order_acquire));
+        } else if (init_ok && sw_ptr && sw_ptr->usesMemfd()) {
+            publishSwPool(sw_ptr, surface_generation_.load(std::memory_order_acquire));
         }
 
         if (init_ok && render_ctx_ && backend_) {
@@ -379,6 +432,9 @@ private:
                 backend_name_ = backend_->name();
                 backend_shared_texture_ = backend_->supportsSharedTexture();
                 backend_hdr_supported_ = backend_->supportsHdr();
+                backend_adapter_vendor_id_ = backend_->adapterVendorId();
+                backend_adapter_device_id_ = backend_->adapterDeviceId();
+                backend_adapter_description_ = backend_->adapterDescription();
             }
         }
         init_cv_.notify_all();
@@ -386,6 +442,9 @@ private:
         if (!init_ok || !render_ctx_ || !backend_) {
             return;
         }
+
+        int consecutive_render_errors = 0;
+        constexpr int kRenderErrorFallbackThreshold = 10;
 
         while (true) {
             bool do_resize = false;
@@ -398,7 +457,8 @@ private:
             {
                 std::unique_lock<std::mutex> lock(render_mutex_);
                 render_cv_.wait(lock, [this]() {
-                    return render_stop_ || render_frame_pending_ || render_resize_pending_ || render_fallback_requested_;
+                    return render_stop_ || render_frame_pending_ || render_resize_pending_ ||
+                           render_redraw_pending_ || render_fallback_requested_;
                 });
 
                 if (render_stop_) break;
@@ -415,6 +475,10 @@ private:
                     do_resize = true;
                     render_resize_pending_ = false;
                 }
+                if (render_redraw_pending_) {
+                    force_redraw = true;
+                    render_redraw_pending_ = false;
+                }
                 if (render_frame_pending_) {
                     render_frame_pending_ = false;
                 }
@@ -422,8 +486,9 @@ private:
 
             if (do_fallback && backend_->supportsSharedTexture()) {
                 api_.render_context_set_update_callback(render_ctx_, nullptr, nullptr);
-                surface_generation_.fetch_add(1, std::memory_order_acq_rel);
+                uint64_t new_gen = surface_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
                 gpu_ptr = nullptr;
+                sw_ptr = nullptr;
                 std::unique_ptr<RenderBackend> old_backend;
                 {
                     std::lock_guard<std::mutex> blk(backend_mutex_);
@@ -437,7 +502,12 @@ private:
                 std::string sw_err;
                 if (sw_backend->init(api_, mpv_, &render_ctx_, sw_err)) {
                     bool sw_recreated = false;
-                    sw_backend->ensureSurface(req_w, req_h, false, sw_recreated, sw_err);
+                    if (!sw_backend->ensureSurface(req_w, req_h, false, sw_recreated, sw_err)) {
+                        sw_backend->shutdown(api_, render_ctx_);
+                        render_ctx_ = nullptr;
+                        break;
+                    }
+                    sw_ptr = sw_backend.get();
                     {
                         std::lock_guard<std::mutex> blk(backend_mutex_);
                         backend_ = std::move(sw_backend);
@@ -448,12 +518,19 @@ private:
                         backend_name_ = backend_->name();
                         backend_shared_texture_ = false;
                         backend_hdr_supported_ = false;
+                        backend_adapter_vendor_id_ = 0;
+                        backend_adapter_device_id_ = 0;
+                        backend_adapter_description_.clear();
                     }
                     Writer bw;
                     bw.str(backend_->name());
                     bw.u8(0);
                     bw.u8(0);
                     sendMsg(EVT_BACKEND_UPDATE, bw);
+                    if (sw_ptr && sw_ptr->usesMemfd()) {
+                        publishSwPool(sw_ptr, new_gen);
+                    }
+                    consecutive_render_errors = 0;
                     do_resize = false;
                     force_redraw = true;
                 } else {
@@ -469,6 +546,8 @@ private:
                         uint64_t new_gen = surface_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
                         if (gpu_ptr) {
                             publishSurfacePool(gpu_ptr, new_gen);
+                        } else if (sw_ptr && sw_ptr->usesMemfd()) {
+                            publishSwPool(sw_ptr, new_gen);
                         }
                         force_redraw = true;
                     }
@@ -496,23 +575,29 @@ private:
 
             int slot = backend_->acquireFreeSlot();
             if (slot < 0) {
-                int skip = 1;
-                mpv_render_param skip_params[] = {
-                    { MPV_RENDER_PARAM_SKIP_RENDERING, &skip },
-                    { MPV_RENDER_PARAM_INVALID, nullptr },
-                };
-                api_.render_context_render(render_ctx_, skip_params);
-                if (block_vsync) {
-                    if (!vsync_pacer_.waitForNextTick(
-                            display_fps_.load(std::memory_order_acquire),
-                            render_mutex_,
-                            render_cv_,
-                            render_stop_
-                        )) {
-                        break;
+                if (has_update_frame) {
+                    int skip = 1;
+                    mpv_render_param skip_params[] = {
+                        { MPV_RENDER_PARAM_SKIP_RENDERING, &skip },
+                        { MPV_RENDER_PARAM_INVALID, nullptr },
+                    };
+                    api_.render_context_render(render_ctx_, skip_params);
+                    if (block_vsync) {
+                        if (!vsync_pacer_.waitForNextTick(
+                                display_fps_.load(std::memory_order_acquire),
+                                render_mutex_,
+                                render_cv_,
+                                render_stop_
+                            )) {
+                            break;
+                        }
                     }
+                    api_.render_context_report_swap(render_ctx_);
                 }
-                api_.render_context_report_swap(render_ctx_);
+                if (force_redraw) {
+                    std::lock_guard<std::mutex> lock(render_mutex_);
+                    render_redraw_pending_ = true;
+                }
                 continue;
             }
 
@@ -520,23 +605,37 @@ private:
             std::string render_err;
             if (!backend_->renderFrame(api_, render_ctx_, slot, frame, render_err)) {
                 backend_->releaseSlot(slot);
+                ++consecutive_render_errors;
+                if (consecutive_render_errors >= kRenderErrorFallbackThreshold && backend_->supportsSharedTexture()) {
+                    Writer lw;
+                    lw.u8(MEVT_LOG_MESSAGE);
+                    lw.str("electron-libmpv");
+                    lw.str("error");
+                    lw.str("Repeated GPU renderFrame failures (" + render_err + "); switching to software fallback");
+                    sendMsg(EVT_MPV_EVENT, lw);
+                    std::lock_guard<std::mutex> lock(render_mutex_);
+                    render_fallback_requested_ = true;
+                }
                 continue;
             }
+            consecutive_render_errors = 0;
 
-            if (block_vsync) {
-                if (!vsync_pacer_.waitForNextTick(
-                        display_fps_.load(std::memory_order_acquire),
-                        render_mutex_,
-                        render_cv_,
-                        render_stop_
-                    )) {
-                    backend_->releaseSlot(slot);
-                    break;
+            if (has_update_frame) {
+                if (block_vsync) {
+                    if (!vsync_pacer_.waitForNextTick(
+                            display_fps_.load(std::memory_order_acquire),
+                            render_mutex_,
+                            render_cv_,
+                            render_stop_
+                        )) {
+                        backend_->releaseSlot(slot);
+                        break;
+                    }
+                    auto now = std::chrono::steady_clock::now().time_since_epoch();
+                    frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
                 }
-                auto now = std::chrono::steady_clock::now().time_since_epoch();
-                frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+                api_.render_context_report_swap(render_ctx_);
             }
-            api_.render_context_report_swap(render_ctx_);
 
             if (frame.type == FrameHandleType::LinuxNativePixmap) {
                 Writer fw;
@@ -549,13 +648,20 @@ private:
                 }
             } else if (frame.type == FrameHandleType::SoftwareRgba) {
                 Writer fw;
-                fw.i32(frame.slot_id);
-                fw.u64(gen);
-                fw.i32(frame.width);
-                fw.i32(frame.height);
-                fw.u64(static_cast<uint64_t>(frame.sw_stride));
-                fw.i64(frame.timestamp_us);
-                fw.bytes(frame.sw_pixels.data(), frame.sw_pixels.size());
+                if (sw_ptr && sw_ptr->usesMemfd()) {
+                    // 20-byte shared-memory frame notification: { slot_id, gen, timestamp_us }.
+                    fw.i32(frame.slot_id);
+                    fw.u64(gen);
+                    fw.i64(frame.timestamp_us);
+                } else {
+                    fw.i32(frame.slot_id);
+                    fw.u64(gen);
+                    fw.i32(frame.width);
+                    fw.i32(frame.height);
+                    fw.u64(static_cast<uint64_t>(frame.sw_stride));
+                    fw.i64(frame.timestamp_us);
+                    fw.bytes(frame.sw_ptr, frame.sw_size);
+                }
                 if (!sendMsg(EVT_SW_FRAME, fw)) {
                     backend_->releaseSlot(slot);
                     break;
@@ -591,6 +697,10 @@ private:
         w.str(api_.last_error);
         w.str(gpu_init_error_);
         w.str(error);
+        w.u32(backend_adapter_vendor_id_);
+        w.u32(backend_adapter_device_id_);
+        w.str(backend_adapter_description_);
+        w.u8(0);  // crossAdapterBridge
         sendMsg(EVT_INIT_RESULT, w);
     }
 
@@ -605,8 +715,19 @@ private:
                     sendInitResult(false, "Malformed CMD_INIT");
                     return false;
                 }
-                target_width_ = std::max(16, static_cast<int>(w));
-                target_height_ = std::max(16, static_cast<int>(h));
+                uint32_t pref_vendor = 0, pref_device = 0;
+                if (!r.u32(pref_vendor)) pref_vendor = 0;
+                if (!r.u32(pref_device)) pref_device = 0;
+                preferred_adapter_vendor_id_ = pref_vendor;
+                preferred_adapter_device_id_ = pref_device;
+
+                std::string app_name;
+                if (!r.str(app_name) || app_name.empty()) {
+                    app_name = "electron-libmpv";
+                }
+
+                target_width_ = std::clamp(static_cast<int>(w), 16, kMaxSurfaceDim);
+                target_height_ = std::clamp(static_cast<int>(h), 16, kMaxSurfaceDim);
                 target_hdr_ = (hdr != 0);
 
                 if (!api_.load(libmpv_path)) {
@@ -623,11 +744,11 @@ private:
 
                 // Core embedded rendering, streaming resilience, and fast GPU-friendly defaults
                 // for smooth 4K 10-bit HDR on integrated GPUs (loaded before mpv.conf so users can override).
-                api_.set_option_string(mpv_, "title", "Stremio Enhanced");
-                api_.set_option_string(mpv_, "audio-client-name", "Stremio Enhanced");
+                api_.set_option_string(mpv_, "title", app_name.c_str());
+                api_.set_option_string(mpv_, "audio-client-name", app_name.c_str());
                 api_.set_option_string(mpv_, "video-timing-offset", "0");
                 api_.set_option_string(mpv_, "video-sync", "audio");
-                api_.set_option_string(mpv_, "hwdec", "vaapi,vaapi-copy,auto-copy");
+                api_.set_option_string(mpv_, "hwdec", "vaapi,nvdec,vaapi-copy,nvdec-copy,auto-copy");
                 api_.set_option_string(
                     mpv_,
                     "stream-lavf-o",
@@ -668,6 +789,7 @@ private:
                 }
 
                 syncDisplayFpsFromMpv();
+                api_.observe_property(mpv_, 2, "display-fps-override", MPV_FORMAT_DOUBLE);
                 api_.request_log_messages(mpv_, "warn");
 
                 render_init_done_ = false;
@@ -697,8 +819,8 @@ private:
                 int32_t w = 0, h = 0;
                 uint8_t has_hdr = 0, hdr = 0;
                 if (!r.i32(w) || !r.i32(h) || !r.u8(has_hdr) || !r.u8(hdr)) return true;
-                w = std::max(16, static_cast<int>(w));
-                h = std::max(16, static_cast<int>(h));
+                w = std::clamp(static_cast<int>(w), 16, kMaxSurfaceDim);
+                h = std::clamp(static_cast<int>(h), 16, kMaxSurfaceDim);
                 {
                     std::lock_guard<std::mutex> lock(render_mutex_);
                     bool req_hdr = has_hdr ? (hdr != 0) : target_hdr_;
@@ -718,10 +840,20 @@ private:
                 int32_t slot = -1;
                 uint64_t gen = 0;
                 if (!r.i32(slot) || !r.u64(gen)) return true;
-                std::lock_guard<std::mutex> blk(backend_mutex_);
-                if (backend_ && (gen == std::numeric_limits<uint64_t>::max() ||
-                                 gen == surface_generation_.load(std::memory_order_acquire))) {
-                    backend_->releaseSlot(slot);
+                bool released = false;
+                {
+                    std::lock_guard<std::mutex> blk(backend_mutex_);
+                    if (backend_ && (gen == std::numeric_limits<uint64_t>::max() ||
+                                     gen == surface_generation_.load(std::memory_order_acquire))) {
+                        backend_->releaseSlot(slot);
+                        released = true;
+                    }
+                }
+                if (released) {
+                    std::lock_guard<std::mutex> lock(render_mutex_);
+                    if (render_redraw_pending_) {
+                        render_cv_.notify_one();
+                    }
                 }
                 return true;
             }
@@ -903,6 +1035,7 @@ private:
     bool render_stop_ = false;
     bool render_frame_pending_ = false;
     bool render_resize_pending_ = false;
+    bool render_redraw_pending_ = false;
     bool render_fallback_requested_ = false;
     bool render_init_done_ = false;
     bool render_init_ok_ = false;
@@ -911,6 +1044,11 @@ private:
     std::string backend_name_ = "uninitialized";
     bool backend_shared_texture_ = false;
     bool backend_hdr_supported_ = false;
+    uint32_t preferred_adapter_vendor_id_ = 0;
+    uint32_t preferred_adapter_device_id_ = 0;
+    uint32_t backend_adapter_vendor_id_ = 0;
+    uint32_t backend_adapter_device_id_ = 0;
+    std::string backend_adapter_description_;
 
     int target_width_ = 1280;
     int target_height_ = 720;

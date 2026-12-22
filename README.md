@@ -12,7 +12,7 @@ A package inspired by [mpv.js](https://github.com/Kagami/mpv.js/) for modern Ele
 
 | Platform | GPU Backend | Shared Texture Handle | HDR Support | Runtime Library |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | ANGLE (EGL/GLES3) + D3D11 (`angle-d3d11`) | D3D11 Shared NT Handle (`ntHandle`) | Yes (RGBA16F) | `libmpv-2.dll` |
+| **Windows** | ANGLE (EGL/GLES3) + D3D11 (`angle-d3d11`), fallback to WGL + `WGL_NV_DX_interop2` (`wgl-d3d11`, e.g. Electron 44+) | D3D11 Shared NT Handle (`ntHandle`) | Yes (RGBA16F) | `libmpv-2.dll` |
 | **Linux** | Headless GBM + EGL DMA-BUF (`egl-dmabuf`) | NativePixmap DMA-BUF FD (`nativePixmap`) | Yes (RGBA16F) | `libmpv.so.2` |
 | **macOS** (11.0+) | CGL OpenGL 3.2 Core + IOSurface (`cgl-iosurface`) | `IOSurfaceRef` (`ioSurface`) | Yes (64RGBAHalf) | `libmpv.2.dylib` |
 | **Fallback (All)** | Software (`MPV_RENDER_API_TYPE_SW`) | RGBA CPU Buffer (`software`) | No | Any of the above |
@@ -26,7 +26,7 @@ On Linux, `libmpv` runs inside a lightweight helper executable (`electron-libmpv
 The `mpv` C headers are bundled in this repository and `libmpv` is loaded dynamically at runtime, so you do not need `libmpv` development libraries to compile the addon.
 
 * **Windows**: Visual Studio Build Tools with the "Desktop development with C++" workload (C++17).
-* **Linux**: GCC or Clang with C++17 support, `make`, Python, and EGL/GLES2/GBM development headers (for example, on Debian/Ubuntu: `sudo apt install build-essential libegl-dev libgles2-dev libgbm-dev`).
+* **Linux**: GCC or Clang with C++17 support, `make`, and Python (EGL/GLES2/GBM definitions are bundled and loaded dynamically via `dlopen`, so `-dev` headers are not required at build time; `libgbm` and `libEGL` are required at runtime for GPU mode).
 * **macOS**: Xcode Command Line Tools (`xcode-select --install`), targeting macOS 11.0+.
 
 ### Runtime Requirements (`libmpv`)
@@ -65,6 +65,7 @@ const Mpv = require("electron-libmpv");
 const player = new Mpv({
   libmpvPath: "", // Optional: explicit path to libmpv
   configPath: "", // Optional: path to an mpv.conf file
+  appName: "electron-libmpv", // Optional: identity reported to OS audio mixers / title
   width: 1280,
   height: 720,
   onEvent: (event) => {
@@ -73,7 +74,8 @@ const player = new Mpv({
   },
   onFrame: (frame) => {
     // frame.kind is "sharedTexture" (with frame.handle) or "software" (with frame.buffer)
-    // Pass frame.handle to Electron's sharedTexture API, then release the slot when done:
+    // IMPORTANT: Import frame.handle synchronously inside onFrame before returning!
+    // Then release the slot when done:
     player.releaseFrame(frame.slotId, frame.generation);
   },
 });
@@ -83,6 +85,9 @@ const init = player.initialize({
   height: 720,
   hdr: false,
   preferGpu: true,
+  // Optional: target a specific GPU adapter (multi-GPU / hybrid laptops)
+  // preferredAdapterVendorId: 0x8086,
+  // preferredAdapterDeviceId: 0x9a49,
 });
 
 if (!init.ok) {
@@ -97,73 +102,17 @@ if (!init.ok) {
 
 ### API Summary
 
-* `new Mpv(options?)`: Creates a player instance (`libmpvPath`, `configPath`, `width`, `height`, `onEvent`, `onFrame`).
-* `initialize(options?)`: Initializes `libmpv` and starts the render thread (`width`, `height`, `hdr`, `preferGpu`). Returns `{ ok, backend, sharedTexture, hdrSupported, libmpvPath, gpuError, error }`.
+* `new Mpv(options?)`: Creates a player instance (`libmpvPath`, `configPath`, `appName`, `width`, `height`, `onEvent`, `onFrame`).
+* `initialize(options?)`: Initializes `libmpv` and starts the render thread (`width`, `height`, `hdr`, `preferGpu`, `preferredAdapterVendorId`, `preferredAdapterDeviceId`). Returns `{ ok, backend, sharedTexture, hdrSupported, adapterVendorId, adapterDeviceId, adapterDescription, crossAdapterBridge, libmpvPath, gpuError, error }`.
 * `resize(width, height, hdr?)`: Resizes the render surfaces and optionally toggles HDR.
-* `releaseFrame(slotId, generation?)`: Returns a triple-buffer frame slot back to the render pool after Electron finishes importing it.
+* `releaseFrame(slotId, generation?)`: Returns a triple-buffer frame slot back to the render pool after Electron finishes importing it. Note: `frame.handle` must be imported synchronously inside `onFrame` before returning.
 * `enableSoftwareFallback()`: Switches an active GPU backend to software rendering at runtime.
 * `command(...args)`: Sends an mpv command (for example `player.command("loadfile", url)`).
 * `property(name, value)`: Sets an mpv property (string, number, or boolean).
 * `getRawProperty(name, format?)`: Reads an mpv property as `"string"` (default) or `"node"`.
 * `observeProperty(name, format?)`: Observes property changes (`"string"`, `"double"`, `"flag"`, `"int64"`, `"node"`).
 * `unobserveAll()`: Removes all property observers.
-* `getBackendInfo()`: Returns current `libmpv` loading state, active backend, shared texture support, and HDR capability.
-* `destroy()`: Shuts down the render thread, helper process (on Linux), and `libmpv` instance.
-
-Full TypeScript definitions are included in [index.d.ts](./index.d.ts).
-
-
-## Usage
-
-```js
-const Mpv = require("electron-libmpv");
-
-const player = new Mpv({
-  libmpvPath: "", // Optional: explicit path to libmpv
-  configPath: "", // Optional: path to an mpv.conf file
-  width: 1280,
-  height: 720,
-  onEvent: (event) => {
-    // Handles start-file, file-loaded, playback-restart, end-file, property-change, log-message
-    console.log("mpv event:", event);
-  },
-  onFrame: (frame) => {
-    // frame.kind is "sharedTexture" (with frame.handle) or "software" (with frame.buffer)
-    // Pass frame.handle to Electron's sharedTexture API, then release the slot when done:
-    player.releaseFrame(frame.slotId, frame.generation);
-  },
-});
-
-const init = player.initialize({
-  width: 1280,
-  height: 720,
-  hdr: false,
-  preferGpu: true,
-});
-
-if (!init.ok) {
-  console.error("Failed to initialize mpv:", init.error);
-} else {
-  console.log("Active backend:", init.backend, "HDR:", init.hdrSupported);
-  player.observeProperty("time-pos", "double");
-  player.observeProperty("duration", "double");
-  player.command("loadfile", "/path/to/video.mkv");
-}
-```
-
-### API Summary
-
-* `new Mpv(options?)`: Creates a player instance (`libmpvPath`, `configPath`, `width`, `height`, `onEvent`, `onFrame`).
-* `initialize(options?)`: Initializes `libmpv` and starts the render thread (`width`, `height`, `hdr`, `preferGpu`). Returns `{ ok, backend, sharedTexture, hdrSupported, libmpvPath, gpuError, error }`.
-* `resize(width, height, hdr?)`: Resizes the render surfaces and optionally toggles HDR.
-* `releaseFrame(slotId, generation?)`: Returns a triple-buffer frame slot back to the render pool after Electron finishes importing it.
-* `enableSoftwareFallback()`: Switches an active GPU backend to software rendering at runtime.
-* `command(...args)`: Sends an mpv command (for example `player.command("loadfile", url)`).
-* `property(name, value)`: Sets an mpv property (string, number, or boolean).
-* `getRawProperty(name, format?)`: Reads an mpv property as `"string"` (default) or `"node"`.
-* `observeProperty(name, format?)`: Observes property changes (`"string"`, `"double"`, `"flag"`, `"int64"`, `"node"`).
-* `unobserveAll()`: Removes all property observers.
-* `getBackendInfo()`: Returns current `libmpv` loading state, active backend, shared texture support, and HDR capability.
+* `getBackendInfo()`: Returns current `libmpv` loading state, active backend, shared texture support, HDR capability, and GPU adapter metadata.
 * `destroy()`: Shuts down the render thread, helper process (on Linux), and `libmpv` instance.
 
 Full TypeScript definitions are included in [index.d.ts](./index.d.ts).

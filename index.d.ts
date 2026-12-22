@@ -45,6 +45,7 @@ declare module 'electron-libmpv' {
         export interface MpvOptions {
             libmpvPath?: string;
             configPath?: string;
+            appName?: string;
             width?: number;
             height?: number;
             onEvent?: (event: MpvEvent) => void;

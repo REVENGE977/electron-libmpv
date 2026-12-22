@@ -17,6 +17,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach_time.h>
 #endif
 
 namespace electron_mpv {
@@ -36,15 +38,36 @@ public:
         // Supported on Windows 10 1803+; falls back to standard waitable timer on older builds.
         constexpr DWORD kHighResFlags = 0x00000001U | 0x00000002U;
         timer_ = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlags, TIMER_ALL_ACCESS);
-        if (!timer_) {
+        if (timer_) {
+            high_res_timer_ = true;
+        } else {
             timer_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+            winmm_lib_ = LoadLibraryW(L"winmm.dll");
+            if (winmm_lib_) {
+                using TimePeriodFn = unsigned int (WINAPI*)(unsigned int);
+                auto begin_period = reinterpret_cast<TimePeriodFn>(GetProcAddress(winmm_lib_, "timeBeginPeriod"));
+                time_end_period_ = reinterpret_cast<TimePeriodFn>(GetProcAddress(winmm_lib_, "timeEndPeriod"));
+                if (begin_period && time_end_period_ && begin_period(1) == 0) {
+                    timer_period_active_ = true;
+                }
+            }
         }
         stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+#elif defined(__APPLE__)
+        mach_timebase_info(&timebase_);
 #endif
     }
 
     ~VsyncPacer() {
 #ifdef _WIN32
+        if (timer_period_active_ && time_end_period_) {
+            time_end_period_(1);
+            timer_period_active_ = false;
+        }
+        if (winmm_lib_) {
+            FreeLibrary(winmm_lib_);
+            winmm_lib_ = nullptr;
+        }
         if (timer_) {
             CloseHandle(timer_);
             timer_ = nullptr;
@@ -129,7 +152,9 @@ public:
         const auto remaining = target - now;
 
 #ifdef _WIN32
-        constexpr auto kSpinMargin = std::chrono::microseconds(600);
+        const auto kSpinMargin = high_res_timer_
+            ? std::chrono::microseconds(250)
+            : std::chrono::microseconds(1200);
         if (remaining > kSpinMargin && timer_ && stop_event_) {
             const auto sleep_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining - kSpinMargin).count();
             LARGE_INTEGER due = {};
@@ -150,14 +175,33 @@ public:
                 return false;
             }
         }
+#elif defined(__APPLE__)
+        // Two-stage wait on macOS: interruptible condvar until 1500us out, then short
+        // mach_wait_until slices down to 200us so shutdown stays fast while cutting spin CPU ~7.5x.
+        constexpr auto kCvMargin = std::chrono::microseconds(1500);
+        constexpr auto kSpinMargin = std::chrono::microseconds(200);
+        if (remaining > kCvMargin) {
+            std::unique_lock<std::mutex> lock(stop_mutex);
+            if (stop_cv.wait_until(lock, target - kCvMargin, [&]() {
+                    return stop_flag || cancelled_.load(std::memory_order_acquire);
+                })) {
+                return false;
+            }
+        }
+        if (timebase_.denom > 0) {
+            while (!cancelled_.load(std::memory_order_acquire)) {
+                auto rem = target - Clock::now();
+                if (rem <= kSpinMargin) break;
+                int64_t sleep_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(rem - kSpinMargin).count();
+                if (sleep_ns > 1500000) sleep_ns = 1500000;
+                uint64_t mach_delta = static_cast<uint64_t>(sleep_ns) * timebase_.denom / timebase_.numer;
+                mach_wait_until(mach_absolute_time() + mach_delta);
+            }
+            if (cancelled_.load(std::memory_order_acquire)) return false;
+        }
 #else
-#ifdef __APPLE__
-        // macOS pthread_cond_timedwait timer coalescing can overshoot by ~0.5-1.2ms.
-        constexpr auto kSpinMargin = std::chrono::microseconds(1500);
-#else
-        // Linux futex/hrtimers typically wake within ~50-250us.
-        constexpr auto kSpinMargin = std::chrono::microseconds(500);
-#endif
+        // Linux futex/hrtimers typically wake within ~50-200us.
+        constexpr auto kSpinMargin = std::chrono::microseconds(250);
         if (remaining > kSpinMargin) {
             std::unique_lock<std::mutex> lock(stop_mutex);
             if (stop_cv.wait_until(lock, target - kSpinMargin, [&]() {
@@ -197,6 +241,12 @@ private:
 #ifdef _WIN32
     HANDLE timer_ = nullptr;
     HANDLE stop_event_ = nullptr;
+    bool high_res_timer_ = false;
+    HMODULE winmm_lib_ = nullptr;
+    unsigned int (WINAPI* time_end_period_)(unsigned int) = nullptr;
+    bool timer_period_active_ = false;
+#elif defined(__APPLE__)
+    mach_timebase_info_data_t timebase_{ 0, 0 };
 #endif
 };
 

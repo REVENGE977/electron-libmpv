@@ -13,8 +13,11 @@
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <string>
 
 #include "gpu_backend.h"
@@ -215,6 +218,11 @@ inline IDXGIAdapter1* FindDxgiAdapterByIds(uint32_t vendor_id, uint32_t device_i
 
 class WinAngleD3D11Backend final : public RenderBackend {
 public:
+    ~WinAngleD3D11Backend() override {
+        destroySurfaces();
+        cleanupContext();
+    }
+
     const char* name() const override { return "angle-d3d11"; }
     bool supportsSharedTexture() const override { return true; }
     bool supportsHdr() const override { return hdr_supported_; }
@@ -227,7 +235,10 @@ public:
     }
 
     bool init(const MpvApi& api, mpv_handle* mpv, mpv_render_context** out_ctx, std::string& out_error) override {
-        if (!loadAngleLibs(out_error)) return false;
+        if (!loadAngleLibs(out_error)) {
+            cleanupContext();
+            return false;
+        }
 
         bool created = false;
         if (preferred_vendor_id_ != 0) {
@@ -329,14 +340,24 @@ public:
             this
         };
         char api_type[] = MPV_RENDER_API_TYPE_OPENGL;
+        int advanced = 1;
 
         mpv_render_param params[] = {
             { MPV_RENDER_PARAM_API_TYPE, api_type },
             { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+            { MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced },
             { MPV_RENDER_PARAM_INVALID, nullptr },
         };
 
         int err = api.render_context_create(out_ctx, mpv, params);
+        if (err == MPV_ERROR_INVALID_PARAMETER || err == MPV_ERROR_NOT_IMPLEMENTED) {
+            mpv_render_param legacy_params[] = {
+                { MPV_RENDER_PARAM_API_TYPE, api_type },
+                { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+                { MPV_RENDER_PARAM_INVALID, nullptr },
+            };
+            err = api.render_context_create(out_ctx, mpv, legacy_params);
+        }
         if (err < 0) {
             out_error = std::string("mpv_render_context_create (Windows ANGLE) failed: ") + api.error_string(err);
             cleanupContext();
@@ -348,8 +369,8 @@ public:
     }
 
     bool ensureSurface(int width, int height, bool hdr, bool& out_recreated, std::string& out_error) override {
-        width = width < 16 ? 16 : width;
-        height = height < 16 ? 16 : height;
+        width = std::clamp(width, 16, kMaxSurfaceDim);
+        height = std::clamp(height, 16, kMaxSurfaceDim);
         bool use_hdr = hdr && hdr_supported_;
 
         if (width == width_ && height == height_ && use_hdr == hdr_active_ && surfaces_ready_) {
@@ -418,7 +439,8 @@ public:
             return false;
         }
 
-        glFinish_();
+        if (glFlush_) glFlush_();
+        else glFinish_();
         d3d_context_->Flush();
 
         HANDLE dup = DuplicateWinNtHandle(s.nt_handle);
@@ -541,6 +563,7 @@ private:
         glBindFramebuffer_ = reinterpret_cast<decltype(glBindFramebuffer_)>(getProcAddress(this, "glBindFramebuffer"));
         glFramebufferTexture2D_ = reinterpret_cast<decltype(glFramebufferTexture2D_)>(getProcAddress(this, "glFramebufferTexture2D"));
         glCheckFramebufferStatus_ = reinterpret_cast<decltype(glCheckFramebufferStatus_)>(getProcAddress(this, "glCheckFramebufferStatus"));
+        glFlush_ = reinterpret_cast<decltype(glFlush_)>(getProcAddress(this, "glFlush"));
         glFinish_ = reinterpret_cast<decltype(glFinish_)>(getProcAddress(this, "glFinish"));
         glEGLImageTargetTexture2DOES_ = reinterpret_cast<decltype(glEGLImageTargetTexture2DOES_)>(
             getProcAddress(this, "glEGLImageTargetTexture2DOES")
@@ -548,7 +571,7 @@ private:
 
         if (!glGenTextures_ || !glDeleteTextures_ || !glBindTexture_ || !glTexParameteri_ ||
             !glGenFramebuffers_ || !glDeleteFramebuffers_ || !glBindFramebuffer_ ||
-            !glFramebufferTexture2D_ || !glCheckFramebufferStatus_ || !glFinish_) {
+            !glFramebufferTexture2D_ || !glCheckFramebufferStatus_ || (!glFlush_ && !glFinish_)) {
             out_error = "Missing core GLES2/3 symbols in libGLESv2.dll";
             return false;
         }
@@ -766,6 +789,7 @@ private:
     void (__stdcall* glBindFramebuffer_)(GLenum, GLuint) = nullptr;
     void (__stdcall* glFramebufferTexture2D_)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
     GLenum (__stdcall* glCheckFramebufferStatus_)(GLenum) = nullptr;
+    void (__stdcall* glFlush_)(void) = nullptr;
     void (__stdcall* glFinish_)(void) = nullptr;
     void (__stdcall* glEGLImageTargetTexture2DOES_)(GLenum, EGLImageKHR) = nullptr;
 };
@@ -780,6 +804,11 @@ constexpr GLenum kWglAccessReadWriteNv = 0x0001;
 
 class WinWglD3D11Backend final : public RenderBackend {
 public:
+    ~WinWglD3D11Backend() override {
+        destroySurfaces();
+        cleanupContext();
+    }
+
     const char* name() const override { return "wgl-d3d11"; }
     bool supportsSharedTexture() const override { return true; }
     bool supportsHdr() const override { return hdr_supported_; }
@@ -813,14 +842,24 @@ public:
             this
         };
         char api_type[] = MPV_RENDER_API_TYPE_OPENGL;
+        int advanced = 1;
 
         mpv_render_param params[] = {
             { MPV_RENDER_PARAM_API_TYPE, api_type },
             { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+            { MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced },
             { MPV_RENDER_PARAM_INVALID, nullptr },
         };
 
         int err = api.render_context_create(out_ctx, mpv, params);
+        if (err == MPV_ERROR_INVALID_PARAMETER || err == MPV_ERROR_NOT_IMPLEMENTED) {
+            mpv_render_param legacy_params[] = {
+                { MPV_RENDER_PARAM_API_TYPE, api_type },
+                { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+                { MPV_RENDER_PARAM_INVALID, nullptr },
+            };
+            err = api.render_context_create(out_ctx, mpv, legacy_params);
+        }
         if (err < 0) {
             out_error = std::string("mpv_render_context_create (Windows WGL) failed: ") + api.error_string(err);
             cleanupContext();
@@ -832,8 +871,8 @@ public:
     }
 
     bool ensureSurface(int width, int height, bool hdr, bool& out_recreated, std::string& out_error) override {
-        width = width < 16 ? 16 : width;
-        height = height < 16 ? 16 : height;
+        width = std::clamp(width, 16, kMaxSurfaceDim);
+        height = std::clamp(height, 16, kMaxSurfaceDim);
         bool use_hdr = hdr && hdr_supported_;
 
         if (width == width_ && height == height_ && use_hdr == hdr_active_ && surfaces_ready_) {
@@ -902,24 +941,53 @@ public:
         };
 
         int err = api.render_context_render(ctx, params);
-        glFinish_();
+        if (glFlush_) glFlush_();
+        else glFinish_();
         wglDXUnlockObjectsNV_(gl_dx_device_, 1, &s.dx_object);
+
+        if (!is_message_window_ && hwnd_) {
+            MSG msg = {};
+            while (PeekMessageW(&msg, hwnd_, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
 
         if (err < 0) {
             out_error = std::string("mpv_render_context_render (Windows WGL) failed: ") + api.error_string(err);
             return false;
         }
 
-        if (export_d3d_device_ && export_d3d_context_ && s.staging_tex && s.render_tex) {
+        if (export_d3d_device_ && export_d3d_context_ && s.staging_tex && s.upload_tex && s.render_tex) {
             d3d_context_->CopyResource(s.staging_tex, s.render_tex);
-            D3D11_MAPPED_SUBRESOURCE mapped = {};
-            HRESULT hr = d3d_context_->Map(s.staging_tex, 0, D3D11_MAP_READ, 0, &mapped);
-            if (FAILED(hr) || !mapped.pData) {
+            D3D11_MAPPED_SUBRESOURCE src_map = {};
+            HRESULT hr = d3d_context_->Map(s.staging_tex, 0, D3D11_MAP_READ, 0, &src_map);
+            if (FAILED(hr) || !src_map.pData) {
                 out_error = "Failed to map cross-adapter staging texture";
                 return false;
             }
-            export_d3d_context_->UpdateSubresource(s.d3d_tex, 0, nullptr, mapped.pData, mapped.RowPitch, 0);
+            D3D11_MAPPED_SUBRESOURCE dst_map = {};
+            hr = export_d3d_context_->Map(s.upload_tex, 0, D3D11_MAP_WRITE, 0, &dst_map);
+            if (FAILED(hr) || !dst_map.pData) {
+                d3d_context_->Unmap(s.staging_tex, 0);
+                out_error = "Failed to map cross-adapter upload texture";
+                return false;
+            }
+            const size_t row_bytes = static_cast<size_t>(width_) * (hdr_active_ ? 8U : 4U);
+            if (src_map.RowPitch == dst_map.RowPitch) {
+                std::memcpy(dst_map.pData, src_map.pData, static_cast<size_t>(src_map.RowPitch) * static_cast<size_t>(height_));
+            } else {
+                const uint8_t* src_ptr = static_cast<const uint8_t*>(src_map.pData);
+                uint8_t* dst_ptr = static_cast<uint8_t*>(dst_map.pData);
+                for (int y = 0; y < height_; ++y) {
+                    std::memcpy(dst_ptr, src_ptr, row_bytes);
+                    src_ptr += src_map.RowPitch;
+                    dst_ptr += dst_map.RowPitch;
+                }
+            }
+            export_d3d_context_->Unmap(s.upload_tex, 0);
             d3d_context_->Unmap(s.staging_tex, 0);
+            export_d3d_context_->CopyResource(s.d3d_tex, s.upload_tex);
             export_d3d_context_->Flush();
         } else {
             if (s.render_tex) {
@@ -964,6 +1032,7 @@ private:
         ID3D11Texture2D* d3d_tex = nullptr;
         ID3D11Texture2D* render_tex = nullptr;   // Non-shared WGL_NV_DX_interop2 render target on d3d_device_
         ID3D11Texture2D* staging_tex = nullptr;  // Cross-adapter CPU readback staging texture (only when WGL != Electron GPU)
+        ID3D11Texture2D* upload_tex = nullptr;   // Cross-adapter CPU write staging texture on export_d3d_device_
         HANDLE nt_handle = nullptr;
         HANDLE dx_object = nullptr;
         GLuint texture = 0;
@@ -1006,34 +1075,66 @@ private:
             return false;
         }
 
-        hwnd_ = CreateWindowExA(
-            0, "STATIC", "electron-libmpv-wgl",
-            WS_POPUP, 0, 0, 1, 1,
-            nullptr, nullptr, GetModuleHandleA(nullptr), nullptr
-        );
-        if (!hwnd_) {
-            out_error = "Failed to create hidden WGL window";
+        static std::once_flag class_once;
+        static bool class_ok = false;
+        HINSTANCE hinst = GetModuleHandleW(nullptr);
+        std::call_once(class_once, [hinst]() {
+            WNDCLASSEXW wc = {};
+            wc.cbSize = sizeof(wc);
+            wc.style = CS_OWNDC;
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = hinst;
+            wc.lpszClassName = L"ElectronLibmpvWglHidden";
+            ATOM atom = RegisterClassExW(&wc);
+            class_ok = (atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
+        });
+        if (!class_ok) {
+            out_error = "Failed to register CS_OWNDC window class for WGL";
             return false;
         }
 
-        hdc_ = GetDC(hwnd_);
-        if (!hdc_) {
-            out_error = "GetDC failed for hidden WGL window";
-            return false;
-        }
+        auto tryCreateAndSetPixelFormat = [&](bool use_message_only) -> bool {
+            hwnd_ = CreateWindowExW(
+                use_message_only ? 0 : (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW),
+                L"ElectronLibmpvWglHidden",
+                L"",
+                WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0, 0, 1, 1,
+                use_message_only ? HWND_MESSAGE : nullptr,
+                nullptr, hinst, nullptr
+            );
+            if (!hwnd_) return false;
+            is_message_window_ = use_message_only;
 
-        PIXELFORMATDESCRIPTOR pfd = {};
-        pfd.nSize = sizeof(pfd);
-        pfd.nVersion = 1;
-        pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-        pfd.iPixelType = PFD_TYPE_RGBA;
-        pfd.cColorBits = 32;
-        pfd.cAlphaBits = 8;
-        pfd.iLayerType = PFD_MAIN_PLANE;
+            hdc_ = GetDC(hwnd_);
+            if (!hdc_) {
+                DestroyWindow(hwnd_);
+                hwnd_ = nullptr;
+                return false;
+            }
 
-        int pf = ChoosePixelFormat(hdc_, &pfd);
-        if (pf == 0 || !SetPixelFormat(hdc_, pf, &pfd)) {
-            out_error = "ChoosePixelFormat / SetPixelFormat failed";
+            PIXELFORMATDESCRIPTOR pfd = {};
+            pfd.nSize = sizeof(pfd);
+            pfd.nVersion = 1;
+            pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+            pfd.iPixelType = PFD_TYPE_RGBA;
+            pfd.cColorBits = 32;
+            pfd.cAlphaBits = 8;
+            pfd.iLayerType = PFD_MAIN_PLANE;
+
+            int pf = ChoosePixelFormat(hdc_, &pfd);
+            if (pf == 0 || !SetPixelFormat(hdc_, pf, &pfd)) {
+                ReleaseDC(hwnd_, hdc_);
+                hdc_ = nullptr;
+                DestroyWindow(hwnd_);
+                hwnd_ = nullptr;
+                return false;
+            }
+            return true;
+        };
+
+        if (!tryCreateAndSetPixelFormat(true) && !tryCreateAndSetPixelFormat(false)) {
+            out_error = "Failed to create hidden WGL window or set pixel format";
             return false;
         }
 
@@ -1101,11 +1202,12 @@ private:
         glBindFramebuffer_ = reinterpret_cast<decltype(glBindFramebuffer_)>(getProcAddress(this, "glBindFramebuffer"));
         glFramebufferTexture2D_ = reinterpret_cast<decltype(glFramebufferTexture2D_)>(getProcAddress(this, "glFramebufferTexture2D"));
         glCheckFramebufferStatus_ = reinterpret_cast<decltype(glCheckFramebufferStatus_)>(getProcAddress(this, "glCheckFramebufferStatus"));
+        glFlush_ = reinterpret_cast<decltype(glFlush_)>(getProcAddress(this, "glFlush"));
         glFinish_ = reinterpret_cast<decltype(glFinish_)>(getProcAddress(this, "glFinish"));
 
         if (!glGenTextures_ || !glDeleteTextures_ || !glBindTexture_ || !glTexParameteri_ ||
             !glGenFramebuffers_ || !glDeleteFramebuffers_ || !glBindFramebuffer_ ||
-            !glFramebufferTexture2D_ || !glCheckFramebufferStatus_ || !glFinish_) {
+            !glFramebufferTexture2D_ || !glCheckFramebufferStatus_ || (!glFlush_ && !glFinish_)) {
             out_error = "Missing core OpenGL FBO symbols in WGL context";
             return false;
         }
@@ -1245,6 +1347,10 @@ private:
             slot.dx_object = wglDXRegisterObjectNV_(
                 gl_dx_device_, slot.render_tex, slot.texture, kGlTexture2d, kWglAccessReadWriteNv
             );
+            if (!slot.dx_object) {
+                slot.render_tex->Release();
+                slot.render_tex = nullptr;
+            }
         }
 
         if (!slot.dx_object && !export_d3d_device_) {
@@ -1268,6 +1374,17 @@ private:
             hr = d3d_device_->CreateTexture2D(&staging_desc, nullptr, &slot.staging_tex);
             if (FAILED(hr) || !slot.staging_tex) {
                 out_error = "ID3D11Device::CreateTexture2D (cross-adapter staging) failed";
+                destroySlot(slot);
+                return false;
+            }
+            D3D11_TEXTURE2D_DESC upload_desc = desc;
+            upload_desc.Usage = D3D11_USAGE_STAGING;
+            upload_desc.BindFlags = 0;
+            upload_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            upload_desc.MiscFlags = 0;
+            hr = export_d3d_device_->CreateTexture2D(&upload_desc, nullptr, &slot.upload_tex);
+            if (FAILED(hr) || !slot.upload_tex) {
+                out_error = "ID3D11Device::CreateTexture2D (cross-adapter upload) failed";
                 destroySlot(slot);
                 return false;
             }
@@ -1319,6 +1436,10 @@ private:
             CloseHandle(s.nt_handle);
             s.nt_handle = nullptr;
         }
+        if (s.upload_tex) {
+            s.upload_tex->Release();
+            s.upload_tex = nullptr;
+        }
         if (s.staging_tex) {
             s.staging_tex->Release();
             s.staging_tex = nullptr;
@@ -1360,6 +1481,7 @@ private:
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
         }
+        is_message_window_ = true;
         if (export_d3d_context_) { export_d3d_context_->Release(); export_d3d_context_ = nullptr; }
         if (export_d3d_device_) { export_d3d_device_->Release(); export_d3d_device_ = nullptr; }
         cross_adapter_bridge_ = false;
@@ -1372,6 +1494,7 @@ private:
     HDC hdc_ = nullptr;
     HGLRC hglrc_ = nullptr;
     HMODULE opengl32_lib_ = nullptr;
+    bool is_message_window_ = true;
 
     ID3D11Device* d3d_device_ = nullptr;
     ID3D11DeviceContext* d3d_context_ = nullptr;
@@ -1414,6 +1537,7 @@ private:
     void (__stdcall* glBindFramebuffer_)(GLenum, GLuint) = nullptr;
     void (__stdcall* glFramebufferTexture2D_)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
     GLenum (__stdcall* glCheckFramebufferStatus_)(GLenum) = nullptr;
+    void (__stdcall* glFlush_)(void) = nullptr;
     void (__stdcall* glFinish_)(void) = nullptr;
 };
 

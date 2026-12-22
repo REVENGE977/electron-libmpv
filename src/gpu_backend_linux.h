@@ -2,8 +2,10 @@
 
 #ifdef __linux__
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -73,6 +75,7 @@ constexpr EGLint kLinuxEglDmaBufPlane0ModifierLoExt = 0x3443;
 constexpr EGLint kLinuxEglDmaBufPlane0ModifierHiExt = 0x3444;
 
 constexpr GLenum kLinuxGlVendor = 0x1F00;
+constexpr GLenum kLinuxGlRenderer = 0x1F01;
 constexpr GLenum kLinuxGlTexture2d = 0x0DE1;
 constexpr GLenum kLinuxGlTextureMinFilter = 0x2801;
 constexpr GLenum kLinuxGlTextureMagFilter = 0x2800;
@@ -101,12 +104,37 @@ typedef void (*PfnGlEglImageTargetTexture2dOes)(GLenum, EGLImageKHR);
 
 class LinuxDmaBufBackend final : public RenderBackend {
 public:
+    ~LinuxDmaBufBackend() override {
+        destroySurfaces();
+        cleanupContext();
+    }
+
     const char* name() const override { return "egl-dmabuf"; }
     bool supportsSharedTexture() const override { return true; }
     bool supportsHdr() const override { return hdr_supported_; }
+    uint32_t adapterVendorId() const override { return adapter_vendor_id_; }
+    uint32_t adapterDeviceId() const override { return adapter_device_id_; }
+    std::string adapterDescription() const override { return adapter_description_; }
+    void setPreferredAdapter(uint32_t vendor_id, uint32_t device_id) override {
+        preferred_vendor_id_ = vendor_id;
+        preferred_device_id_ = device_id;
+    }
+
+    static bool readSysfsHex(const std::string& path, uint32_t& out) {
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f) return false;
+        unsigned int val = 0;
+        bool ok = (std::fscanf(f, "%x", &val) == 1);
+        std::fclose(f);
+        if (ok) out = static_cast<uint32_t>(val);
+        return ok;
+    }
 
     bool init(const MpvApi& api, mpv_handle* mpv, mpv_render_context** out_ctx, std::string& out_error) override {
-        if (!loadLibs(out_error)) return false;
+        if (!loadLibs(out_error)) {
+            cleanupContext();
+            return false;
+        }
 
         // Open DRM render node for headless GBM + separate DRM file description for zero-copy VAAPI.
         // CRITICAL: libva/iHD MUST use its own independent open() of /dev/dri/renderD* (separate
@@ -114,23 +142,48 @@ public:
         // GEM_CLOSE on imported EGLImages to destroy iHD's active VAAPI decode surfaces
         // ("Failed to end picture decode issue: 23" / "vaExportSurfaceHandle() failed").
         // Honor optional ELECTRON_LIBMPV_DRM_DEVICE override for multi-GPU systems.
-        std::vector<std::string> drm_candidates;
+        struct DrmCandidate {
+            std::string path;
+            int priority;
+            uint32_t vendor;
+            uint32_t device;
+        };
+        std::vector<DrmCandidate> drm_candidates;
         const char* env_drm = std::getenv("ELECTRON_LIBMPV_DRM_DEVICE");
         if (env_drm && env_drm[0] != '\0') {
-            drm_candidates.push_back(env_drm);
+            std::string ep(env_drm);
+            std::string base = ep.substr(ep.find_last_of('/') + 1);
+            uint32_t v = 0, d = 0;
+            readSysfsHex("/sys/class/drm/" + base + "/device/vendor", v);
+            readSysfsHex("/sys/class/drm/" + base + "/device/device", d);
+            drm_candidates.push_back({ ep, 0, v, d });
         }
         for (int idx = 128; idx <= 135; ++idx) {
-            drm_candidates.push_back("/dev/dri/renderD" + std::to_string(idx));
+            std::string base = "renderD" + std::to_string(idx);
+            std::string path = "/dev/dri/" + base;
+            uint32_t v = 0, d = 0;
+            readSysfsHex("/sys/class/drm/" + base + "/device/vendor", v);
+            readSysfsHex("/sys/class/drm/" + base + "/device/device", d);
+            int prio = 3;
+            if (preferred_vendor_id_ != 0 && v == preferred_vendor_id_) {
+                prio = (preferred_device_id_ != 0 && d == preferred_device_id_) ? 1 : 2;
+            }
+            drm_candidates.push_back({ path, prio, v, d });
         }
+        std::stable_sort(drm_candidates.begin(), drm_candidates.end(),
+                         [](const DrmCandidate& a, const DrmCandidate& b) { return a.priority < b.priority; });
 
-        for (const auto& path : drm_candidates) {
-            int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+        for (const auto& cand : drm_candidates) {
+            int fd = open(cand.path.c_str(), O_RDWR | O_CLOEXEC);
             if (fd >= 0) {
                 gbm_device* dev = gbm_create_device_(fd);
                 if (dev) {
                     drm_fd_ = fd;
                     gbm_dev_ = dev;
-                    vaapi_drm_fd_ = open(path.c_str(), O_RDWR | O_CLOEXEC);
+                    adapter_vendor_id_ = cand.vendor;
+                    adapter_device_id_ = cand.device;
+                    adapter_description_ = cand.path;
+                    vaapi_drm_fd_ = open(cand.path.c_str(), O_RDWR | O_CLOEXEC);
                     break;
                 }
                 close(fd);
@@ -256,6 +309,10 @@ public:
             if (vendor && (std::strstr(vendor, "NVIDIA") != nullptr || std::strstr(vendor, "nvidia") != nullptr)) {
                 is_nvidia = true;
             }
+            const char* renderer = reinterpret_cast<const char*>(glGetString_(kLinuxGlRenderer));
+            if (renderer && renderer[0] != '\0') {
+                adapter_description_ = renderer;
+            }
         }
         if (!is_nvidia && api.set_property_string) {
             api.set_property_string(mpv, "gpu-hwdec-interop", "vaapi");
@@ -273,6 +330,7 @@ public:
             vaapi_drm_fd_   // independent render_fd (own kernel drm_file) for zero-copy VAAPI interop
         };
         char api_type[] = MPV_RENDER_API_TYPE_OPENGL;
+        int advanced = 1;
 
         int err = -1;
         if (vaapi_drm_fd_ >= 0) {
@@ -280,18 +338,37 @@ public:
                 { MPV_RENDER_PARAM_API_TYPE, api_type },
                 { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
                 { MPV_RENDER_PARAM_DRM_DISPLAY_V2, &drm_params },
+                { MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced },
                 { MPV_RENDER_PARAM_INVALID, nullptr },
             };
             err = api.render_context_create(out_ctx, mpv, params);
+            if (err == MPV_ERROR_INVALID_PARAMETER || err == MPV_ERROR_NOT_IMPLEMENTED) {
+                mpv_render_param legacy_params[] = {
+                    { MPV_RENDER_PARAM_API_TYPE, api_type },
+                    { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+                    { MPV_RENDER_PARAM_DRM_DISPLAY_V2, &drm_params },
+                    { MPV_RENDER_PARAM_INVALID, nullptr },
+                };
+                err = api.render_context_create(out_ctx, mpv, legacy_params);
+            }
         }
         if (err < 0) {
             // Fallback without DRM_DISPLAY_V2 in case an older libmpv rejects it.
             mpv_render_param fallback_params[] = {
                 { MPV_RENDER_PARAM_API_TYPE, api_type },
                 { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+                { MPV_RENDER_PARAM_ADVANCED_CONTROL, &advanced },
                 { MPV_RENDER_PARAM_INVALID, nullptr },
             };
             err = api.render_context_create(out_ctx, mpv, fallback_params);
+            if (err == MPV_ERROR_INVALID_PARAMETER || err == MPV_ERROR_NOT_IMPLEMENTED) {
+                mpv_render_param legacy_fallback[] = {
+                    { MPV_RENDER_PARAM_API_TYPE, api_type },
+                    { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init },
+                    { MPV_RENDER_PARAM_INVALID, nullptr },
+                };
+                err = api.render_context_create(out_ctx, mpv, legacy_fallback);
+            }
         }
         if (err < 0) {
             out_error = std::string("mpv_render_context_create (Linux EGL) failed: ") + api.error_string(err);
@@ -305,8 +382,8 @@ public:
     }
 
     bool ensureSurface(int width, int height, bool hdr, bool& out_recreated, std::string& out_error) override {
-        width = width < 16 ? 16 : width;
-        height = height < 16 ? 16 : height;
+        width = std::clamp(width, 16, kMaxSurfaceDim);
+        height = std::clamp(height, 16, kMaxSurfaceDim);
         bool use_hdr = hdr && hdr_supported_;
 
         if (width == width_ && height == height_ && use_hdr == hdr_active_ && surfaces_ready_) {
@@ -612,6 +689,13 @@ private:
             }
             if (!bo) {
                 bo = gbm_bo_create_(gbm_dev_, w, h, cand.gbm_fmt, kGbmBoUseRendering);
+                if (bo) {
+                    int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
+                    if (planes != 1) {
+                        gbm_bo_destroy_(bo);
+                        bo = nullptr;
+                    }
+                }
             }
             if (!bo) continue;
 
@@ -624,7 +708,12 @@ private:
             uint32_t stride = gbm_bo_get_stride_(bo);
             uint64_t offset = gbm_bo_get_offset_ ? static_cast<uint64_t>(gbm_bo_get_offset_(bo, 0)) : 0;
             uint64_t modifier = gbm_bo_get_modifier_ ? gbm_bo_get_modifier_(bo) : kDrmFormatModInvalid;
-            uint64_t size = static_cast<uint64_t>(stride) * static_cast<uint64_t>(h);
+            off_t fd_size = lseek(fd, 0, SEEK_END);
+            if (fd_size > 0) lseek(fd, 0, SEEK_SET);
+            uint64_t size = std::max<uint64_t>(
+                static_cast<uint64_t>(stride) * static_cast<uint64_t>(h),
+                fd_size > 0 ? static_cast<uint64_t>(fd_size) : 0
+            );
 
             std::vector<EGLint> attribs = {
                 kLinuxEglWidth, w,
@@ -754,6 +843,11 @@ private:
 
     int drm_fd_ = -1;
     int vaapi_drm_fd_ = -1;
+    uint32_t preferred_vendor_id_ = 0;
+    uint32_t preferred_device_id_ = 0;
+    uint32_t adapter_vendor_id_ = 0;
+    uint32_t adapter_device_id_ = 0;
+    std::string adapter_description_;
     gbm_device* gbm_dev_ = nullptr;
     EGLDisplay egl_display_ = kLinuxEglNoDisplay;
     EGLContext egl_context_ = kLinuxEglNoContext;
