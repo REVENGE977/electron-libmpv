@@ -30,6 +30,7 @@ typedef unsigned int EGLBoolean;
 typedef unsigned int EGLenum;
 typedef int32_t EGLint;
 typedef intptr_t EGLAttrib;
+typedef uint64_t EGLuint64KHR;
 typedef void (*__eglMustCastToProperFunctionPointerType)(void);
 
 typedef unsigned int GLenum;
@@ -100,6 +101,7 @@ constexpr uint32_t kGbmBoUseLinear = (1U << 4);
 typedef EGLDisplay (*PfnEglGetPlatformDisplayExt)(EGLenum, void*, const EGLint*);
 typedef EGLImageKHR (*PfnEglCreateImageKhr)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint*);
 typedef EGLBoolean (*PfnEglDestroyImageKhr)(EGLDisplay, EGLImageKHR);
+typedef EGLBoolean (*PfnEglQueryDmaBufModifiersExt)(EGLDisplay, EGLint, EGLint, EGLuint64KHR*, EGLBoolean*, EGLint*);
 typedef void (*PfnGlEglImageTargetTexture2dOes)(GLenum, EGLImageKHR);
 
 class LinuxDmaBufBackend final : public RenderBackend {
@@ -574,6 +576,7 @@ private:
         gbm_device_destroy_ = reinterpret_cast<decltype(gbm_device_destroy_)>(dlsym(gbm_lib_, "gbm_device_destroy"));
         gbm_bo_create_ = reinterpret_cast<decltype(gbm_bo_create_)>(dlsym(gbm_lib_, "gbm_bo_create"));
         gbm_bo_create_with_modifiers_ = reinterpret_cast<decltype(gbm_bo_create_with_modifiers_)>(dlsym(gbm_lib_, "gbm_bo_create_with_modifiers"));
+        gbm_bo_create_with_modifiers2_ = reinterpret_cast<decltype(gbm_bo_create_with_modifiers2_)>(dlsym(gbm_lib_, "gbm_bo_create_with_modifiers2"));
         gbm_bo_destroy_ = reinterpret_cast<decltype(gbm_bo_destroy_)>(dlsym(gbm_lib_, "gbm_bo_destroy"));
         gbm_bo_get_fd_ = reinterpret_cast<decltype(gbm_bo_get_fd_)>(dlsym(gbm_lib_, "gbm_bo_get_fd"));
         gbm_bo_get_stride_ = reinterpret_cast<decltype(gbm_bo_get_stride_)>(dlsym(gbm_lib_, "gbm_bo_get_stride"));
@@ -591,6 +594,7 @@ private:
         eglDestroyContext_ = reinterpret_cast<decltype(eglDestroyContext_)>(dlsym(egl_lib_, "eglDestroyContext"));
         eglMakeCurrent_ = reinterpret_cast<decltype(eglMakeCurrent_)>(dlsym(egl_lib_, "eglMakeCurrent"));
         eglQueryString_ = reinterpret_cast<decltype(eglQueryString_)>(dlsym(egl_lib_, "eglQueryString"));
+        eglGetError_ = reinterpret_cast<decltype(eglGetError_)>(dlsym(egl_lib_, "eglGetError"));
         eglGetProcAddress_ = reinterpret_cast<decltype(eglGetProcAddress_)>(dlsym(egl_lib_, "eglGetProcAddress"));
 
         if (!gbm_create_device_ || !gbm_device_destroy_ || !gbm_bo_create_ || !gbm_bo_destroy_ ||
@@ -604,6 +608,7 @@ private:
         eglGetPlatformDisplayEXT_ = reinterpret_cast<PfnEglGetPlatformDisplayExt>(eglGetProcAddress_("eglGetPlatformDisplayEXT"));
         eglCreateImageKHR_ = reinterpret_cast<PfnEglCreateImageKhr>(eglGetProcAddress_("eglCreateImageKHR"));
         eglDestroyImageKHR_ = reinterpret_cast<PfnEglDestroyImageKhr>(eglGetProcAddress_("eglDestroyImageKHR"));
+        eglQueryDmaBufModifiersEXT_ = reinterpret_cast<PfnEglQueryDmaBufModifiersExt>(eglGetProcAddress_("eglQueryDmaBufModifiersEXT"));
 
         if (!eglCreateImageKHR_ || !eglDestroyImageKHR_) {
             out_error = "Missing eglCreateImageKHR/eglDestroyImageKHR";
@@ -647,13 +652,176 @@ private:
         return ok;
     }
 
-    bool createSlot(SurfaceSlot& slot, int w, int h, bool hdr, std::string& out_error) {
-        struct FormatCandidate {
-            uint32_t gbm_fmt;
-            int gl_internal;
-            const char* electron_fmt;
-        };
+    struct FormatCandidate {
+        uint32_t gbm_fmt;
+        int gl_internal;
+        const char* electron_fmt;
+    };
 
+    gbm_bo* allocBoWithModifiers(int w, int h, uint32_t gbm_fmt, const uint64_t* mods, unsigned int count) const {
+        if (!mods || count == 0) return nullptr;
+        gbm_bo* bo = nullptr;
+        if (gbm_bo_create_with_modifiers2_) {
+            bo = gbm_bo_create_with_modifiers2_(
+                gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                gbm_fmt, mods, count, kGbmBoUseRendering
+            );
+        }
+        if (!bo && gbm_bo_create_with_modifiers_) {
+            bo = gbm_bo_create_with_modifiers_(
+                gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                gbm_fmt, mods, count
+            );
+        }
+        return bo;
+    }
+
+    std::vector<uint64_t> queryRenderableTiledModifiers(uint32_t gbm_fmt) const {
+        std::vector<uint64_t> result;
+        if (!has_dmabuf_modifiers_ || !eglQueryDmaBufModifiersEXT_) return result;
+
+        EGLint count = 0;
+        if (!eglQueryDmaBufModifiersEXT_(egl_display_, static_cast<EGLint>(gbm_fmt), 0, nullptr, nullptr, &count) ||
+            count <= 0) {
+            return result;
+        }
+        constexpr EGLint kMaxQueriedModifiers = 256;
+        if (count > kMaxQueriedModifiers) count = kMaxQueriedModifiers;
+
+        std::vector<EGLuint64KHR> mods(static_cast<size_t>(count), kDrmFormatModInvalid);
+        std::vector<EGLBoolean> external_only(static_cast<size_t>(count), 1);
+        EGLint returned = 0;
+        if (!eglQueryDmaBufModifiersEXT_(
+                egl_display_, static_cast<EGLint>(gbm_fmt), count, mods.data(), external_only.data(), &returned) ||
+            returned <= 0) {
+            return result;
+        }
+        if (returned > count) returned = count;
+
+        result.reserve(static_cast<size_t>(returned));
+        for (EGLint i = 0; i < returned; ++i) {
+            if (external_only[i] != 0) continue;
+            uint64_t mod = static_cast<uint64_t>(mods[i]);
+            if (mod == kDrmFormatModInvalid || mod == kDrmFormatModLinear) continue;
+            result.push_back(mod);
+        }
+        return result;
+    }
+
+    // Takes ownership of `bo`: stores it in `slot.bo` on success, destroys it on failure.
+    bool tryAttachBo(
+        SurfaceSlot& slot,
+        gbm_bo* bo,
+        const FormatCandidate& cand,
+        int w,
+        int h,
+        std::string& last_diag
+    ) {
+        if (!bo) return false;
+
+        int fd = gbm_bo_get_fd_(bo);
+        if (fd < 0) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "gbm_bo_get_fd failed (fmt=0x%08x)", cand.gbm_fmt);
+            last_diag = buf;
+            gbm_bo_destroy_(bo);
+            return false;
+        }
+
+        uint32_t stride = gbm_bo_get_stride_(bo);
+        uint64_t offset = gbm_bo_get_offset_ ? static_cast<uint64_t>(gbm_bo_get_offset_(bo, 0)) : 0;
+        uint64_t modifier = gbm_bo_get_modifier_ ? gbm_bo_get_modifier_(bo) : kDrmFormatModInvalid;
+        off_t fd_size = lseek(fd, 0, SEEK_END);
+        if (fd_size > 0) lseek(fd, 0, SEEK_SET);
+        uint64_t size = std::max<uint64_t>(
+            static_cast<uint64_t>(stride) * static_cast<uint64_t>(h),
+            fd_size > 0 ? static_cast<uint64_t>(fd_size) : 0
+        );
+
+        std::vector<EGLint> attribs = {
+            kLinuxEglWidth, w,
+            kLinuxEglHeight, h,
+            kLinuxEglLinuxDrmFourccExt, static_cast<EGLint>(cand.gbm_fmt),
+            kLinuxEglDmaBufPlane0FdExt, fd,
+            kLinuxEglDmaBufPlane0OffsetExt, static_cast<EGLint>(offset),
+            kLinuxEglDmaBufPlane0PitchExt, static_cast<EGLint>(stride),
+        };
+        if (has_dmabuf_modifiers_ && modifier != kDrmFormatModInvalid) {
+            attribs.push_back(kLinuxEglDmaBufPlane0ModifierLoExt);
+            attribs.push_back(static_cast<EGLint>(modifier & 0xffffffffULL));
+            attribs.push_back(kLinuxEglDmaBufPlane0ModifierHiExt);
+            attribs.push_back(static_cast<EGLint>((modifier >> 32) & 0xffffffffULL));
+        }
+        attribs.push_back(kLinuxEglNone);
+
+        EGLImageKHR image = eglCreateImageKHR_(
+            egl_display_, kLinuxEglNoContext, kLinuxEglLinuxDmaBufExt, nullptr, attribs.data()
+        );
+        if (image == kLinuxEglNoImage) {
+            EGLint egl_err = eglGetError_ ? eglGetError_() : 0;
+            char buf[128];
+            std::snprintf(
+                buf, sizeof(buf),
+                "eglCreateImageKHR failed (0x%x, fmt=0x%08x, mod=0x%llx)",
+                static_cast<unsigned int>(egl_err),
+                cand.gbm_fmt,
+                static_cast<unsigned long long>(modifier)
+            );
+            last_diag = buf;
+            close(fd);
+            gbm_bo_destroy_(bo);
+            return false;
+        }
+
+        GLuint tex = 0, fbo = 0;
+        glGenTextures_(1, &tex);
+        glBindTexture_(kLinuxGlTexture2d, tex);
+        glTexParameteri_(kLinuxGlTexture2d, kLinuxGlTextureMinFilter, kLinuxGlLinear);
+        glTexParameteri_(kLinuxGlTexture2d, kLinuxGlTextureMagFilter, kLinuxGlLinear);
+        glTexParameteri_(kLinuxGlTexture2d, kLinuxGlTextureWrapS, kLinuxGlClampToEdge);
+        glTexParameteri_(kLinuxGlTexture2d, kLinuxGlTextureWrapT, kLinuxGlClampToEdge);
+        glEGLImageTargetTexture2DOES_(kLinuxGlTexture2d, image);
+        glBindTexture_(kLinuxGlTexture2d, 0);
+
+        glGenFramebuffers_(1, &fbo);
+        glBindFramebuffer_(kLinuxGlFramebuffer, fbo);
+        glFramebufferTexture2D_(kLinuxGlFramebuffer, kLinuxGlColorAttachment0, kLinuxGlTexture2d, tex, 0);
+        GLenum status = glCheckFramebufferStatus_(kLinuxGlFramebuffer);
+        glBindFramebuffer_(kLinuxGlFramebuffer, 0);
+
+        if (status != kLinuxGlFramebufferComplete) {
+            char buf[128];
+            std::snprintf(
+                buf, sizeof(buf),
+                "FBO incomplete (0x%x, fmt=0x%08x, mod=0x%llx)",
+                static_cast<unsigned int>(status),
+                cand.gbm_fmt,
+                static_cast<unsigned long long>(modifier)
+            );
+            last_diag = buf;
+            glDeleteFramebuffers_(1, &fbo);
+            glDeleteTextures_(1, &tex);
+            eglDestroyImageKHR_(egl_display_, image);
+            close(fd);
+            gbm_bo_destroy_(bo);
+            return false;
+        }
+
+        slot.bo = bo;
+        slot.dmabuf_fd = fd;
+        slot.stride = stride;
+        slot.offset = offset;
+        slot.size = size;
+        slot.modifier = modifier;
+        slot.egl_image = image;
+        slot.texture = tex;
+        slot.fbo = fbo;
+        slot.gl_internal_format = cand.gl_internal;
+        slot.pixel_format = cand.electron_fmt;
+        return true;
+    }
+
+    bool createSlot(SurfaceSlot& slot, int w, int h, bool hdr, std::string& out_error) {
         std::vector<FormatCandidate> candidates;
         if (hdr) {
             candidates.push_back({ kGbmFormatAbgr16161616f, kLinuxGlRgba16f, "rgbaf16" });
@@ -662,124 +830,116 @@ private:
             candidates.push_back({ kGbmFormatAbgr8888, kLinuxGlRgba8, "rgba" });
         }
 
-        for (const auto& cand : candidates) {
-            gbm_bo* bo = nullptr;
+        std::string last_diag;
 
-            // Prefer GPU-native single-plane tiled layout (e.g. I915_FORMAT_MOD_Y_TILED) for much
-            // higher 4K FBO memory bandwidth when EGL DMA-BUF modifiers are supported.
-            // Reject multi-plane modifiers (e.g. CCS compression) since we export plane 0 only.
+        for (const auto& cand : candidates) {
+            // 1. Prefer explicit GPU-native single-plane tiled modifiers advertised as
+            //    non-external-only by EGL. Using gbm_bo_create_with_modifiers(2) avoids
+            //    implicit gbm_bo_create() modifier bugs (e.g. Mesa 26.3.2 iris) and skips
+            //    multi-plane CCS modifiers while retaining fast tiled FBO bandwidth.
+            if (has_dmabuf_modifiers_ && (gbm_bo_create_with_modifiers2_ || gbm_bo_create_with_modifiers_)) {
+                std::vector<uint64_t> tiled_mods = queryRenderableTiledModifiers(cand.gbm_fmt);
+                const size_t max_attempts = tiled_mods.size();
+                for (size_t attempt = 0; attempt < max_attempts && !tiled_mods.empty(); ++attempt) {
+                    gbm_bo* bo = allocBoWithModifiers(
+                        w, h, cand.gbm_fmt, tiled_mods.data(), static_cast<unsigned int>(tiled_mods.size())
+                    );
+                    if (!bo) break;
+                    int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
+                    uint64_t chosen = gbm_bo_get_modifier_ ? gbm_bo_get_modifier_(bo) : kDrmFormatModInvalid;
+                    if (planes == 1 && chosen != kDrmFormatModInvalid) {
+                        if (tryAttachBo(slot, bo, cand, w, h, last_diag)) {
+                            return true;
+                        }
+                    } else {
+                        gbm_bo_destroy_(bo);
+                    }
+                    auto it = std::find(tiled_mods.begin(), tiled_mods.end(), chosen);
+                    if (it == tiled_mods.end()) {
+                        break;
+                    }
+                    tiled_mods.erase(it);
+                }
+            }
+
+            // 2. Implicit single-plane tiled layout when explicit modifier query was unavailable
+            //    or returned no usable tiled modifiers. If import/FBO creation fails, fall through
+            //    to linear for the same format instead of skipping directly to the next format.
+            bool tried_implicit_rendering = false;
             if (has_dmabuf_modifiers_) {
-                gbm_bo* tiled = gbm_bo_create_(gbm_dev_, w, h, cand.gbm_fmt, kGbmBoUseRendering);
+                gbm_bo* tiled = gbm_bo_create_(
+                    gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h), cand.gbm_fmt, kGbmBoUseRendering
+                );
                 if (tiled) {
                     int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(tiled) : 1;
                     uint64_t mod = gbm_bo_get_modifier_ ? gbm_bo_get_modifier_(tiled) : kDrmFormatModInvalid;
                     if (planes == 1 && mod != kDrmFormatModInvalid) {
-                        bo = tiled;
+                        tried_implicit_rendering = true;
+                        if (tryAttachBo(slot, tiled, cand, w, h, last_diag)) {
+                            return true;
+                        }
                     } else {
                         gbm_bo_destroy_(tiled);
                     }
                 }
             }
-            if (!bo && gbm_bo_create_with_modifiers_) {
+
+            // 3. Explicit linear modifier fallback (highest cross-driver compatibility).
+            if (gbm_bo_create_with_modifiers2_ || gbm_bo_create_with_modifiers_) {
                 uint64_t linear_mod = kDrmFormatModLinear;
-                bo = gbm_bo_create_with_modifiers_(gbm_dev_, w, h, cand.gbm_fmt, &linear_mod, 1);
-            }
-            if (!bo) {
-                bo = gbm_bo_create_(gbm_dev_, w, h, cand.gbm_fmt, kGbmBoUseRendering | kGbmBoUseLinear);
-            }
-            if (!bo) {
-                bo = gbm_bo_create_(gbm_dev_, w, h, cand.gbm_fmt, kGbmBoUseRendering);
+                gbm_bo* bo = allocBoWithModifiers(w, h, cand.gbm_fmt, &linear_mod, 1);
                 if (bo) {
                     int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
-                    if (planes != 1) {
+                    if (planes == 1) {
+                        if (tryAttachBo(slot, bo, cand, w, h, last_diag)) {
+                            return true;
+                        }
+                    } else {
                         gbm_bo_destroy_(bo);
-                        bo = nullptr;
                     }
                 }
             }
-            if (!bo) continue;
 
-            int fd = gbm_bo_get_fd_(bo);
-            if (fd < 0) {
-                gbm_bo_destroy_(bo);
-                continue;
+            // 4. Legacy linear flag fallback.
+            {
+                gbm_bo* bo = gbm_bo_create_(
+                    gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                    cand.gbm_fmt, kGbmBoUseRendering | kGbmBoUseLinear
+                );
+                if (bo) {
+                    int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
+                    if (planes == 1) {
+                        if (tryAttachBo(slot, bo, cand, w, h, last_diag)) {
+                            return true;
+                        }
+                    } else {
+                        gbm_bo_destroy_(bo);
+                    }
+                }
             }
 
-            uint32_t stride = gbm_bo_get_stride_(bo);
-            uint64_t offset = gbm_bo_get_offset_ ? static_cast<uint64_t>(gbm_bo_get_offset_(bo, 0)) : 0;
-            uint64_t modifier = gbm_bo_get_modifier_ ? gbm_bo_get_modifier_(bo) : kDrmFormatModInvalid;
-            off_t fd_size = lseek(fd, 0, SEEK_END);
-            if (fd_size > 0) lseek(fd, 0, SEEK_SET);
-            uint64_t size = std::max<uint64_t>(
-                static_cast<uint64_t>(stride) * static_cast<uint64_t>(h),
-                fd_size > 0 ? static_cast<uint64_t>(fd_size) : 0
-            );
-
-            std::vector<EGLint> attribs = {
-                kLinuxEglWidth, w,
-                kLinuxEglHeight, h,
-                kLinuxEglLinuxDrmFourccExt, static_cast<EGLint>(cand.gbm_fmt),
-                kLinuxEglDmaBufPlane0FdExt, fd,
-                kLinuxEglDmaBufPlane0OffsetExt, static_cast<EGLint>(offset),
-                kLinuxEglDmaBufPlane0PitchExt, static_cast<EGLint>(stride),
-            };
-            if (has_dmabuf_modifiers_ && modifier != kDrmFormatModInvalid) {
-                attribs.push_back(kLinuxEglDmaBufPlane0ModifierLoExt);
-                attribs.push_back(static_cast<EGLint>(modifier & 0xffffffffULL));
-                attribs.push_back(kLinuxEglDmaBufPlane0ModifierHiExt);
-                attribs.push_back(static_cast<EGLint>((modifier >> 32) & 0xffffffffULL));
+            // 5. Last-resort implicit rendering BO fallback (drivers without modifier support
+            //    or returning DRM_FORMAT_MOD_INVALID).
+            if (!tried_implicit_rendering) {
+                gbm_bo* bo = gbm_bo_create_(
+                    gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h), cand.gbm_fmt, kGbmBoUseRendering
+                );
+                if (bo) {
+                    int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
+                    if (planes == 1) {
+                        if (tryAttachBo(slot, bo, cand, w, h, last_diag)) {
+                            return true;
+                        }
+                    } else {
+                        gbm_bo_destroy_(bo);
+                    }
+                }
             }
-            attribs.push_back(kLinuxEglNone);
-
-            EGLImageKHR image = eglCreateImageKHR_(
-                egl_display_, kLinuxEglNoContext, kLinuxEglLinuxDmaBufExt, nullptr, attribs.data()
-            );
-            if (image == kLinuxEglNoImage) {
-                close(fd);
-                gbm_bo_destroy_(bo);
-                continue;
-            }
-
-            GLuint tex = 0, fbo = 0;
-            glGenTextures_(1, &tex);
-            glBindTexture_(kLinuxGlTexture2d, tex);
-            glTexParameteri_(kLinuxGlTexture2d, kLinuxGlTextureMinFilter, kLinuxGlLinear);
-            glTexParameteri_(kLinuxGlTexture2d, kLinuxGlTextureMagFilter, kLinuxGlLinear);
-            glTexParameteri_(kLinuxGlTexture2d, kLinuxGlTextureWrapS, kLinuxGlClampToEdge);
-            glTexParameteri_(kLinuxGlTexture2d, kLinuxGlTextureWrapT, kLinuxGlClampToEdge);
-            glEGLImageTargetTexture2DOES_(kLinuxGlTexture2d, image);
-            glBindTexture_(kLinuxGlTexture2d, 0);
-
-            glGenFramebuffers_(1, &fbo);
-            glBindFramebuffer_(kLinuxGlFramebuffer, fbo);
-            glFramebufferTexture2D_(kLinuxGlFramebuffer, kLinuxGlColorAttachment0, kLinuxGlTexture2d, tex, 0);
-            GLenum status = glCheckFramebufferStatus_(kLinuxGlFramebuffer);
-            glBindFramebuffer_(kLinuxGlFramebuffer, 0);
-
-            if (status != kLinuxGlFramebufferComplete) {
-                glDeleteFramebuffers_(1, &fbo);
-                glDeleteTextures_(1, &tex);
-                eglDestroyImageKHR_(egl_display_, image);
-                close(fd);
-                gbm_bo_destroy_(bo);
-                continue;
-            }
-
-            slot.bo = bo;
-            slot.dmabuf_fd = fd;
-            slot.stride = stride;
-            slot.offset = offset;
-            slot.size = size;
-            slot.modifier = modifier;
-            slot.egl_image = image;
-            slot.texture = tex;
-            slot.fbo = fbo;
-            slot.gl_internal_format = cand.gl_internal;
-            slot.pixel_format = cand.electron_fmt;
-            return true;
         }
 
-        out_error = "Failed to allocate renderable GBM DMA-BUF framebuffer";
+        out_error = last_diag.empty()
+            ? "Failed to allocate renderable GBM DMA-BUF framebuffer"
+            : ("Failed to allocate renderable GBM DMA-BUF framebuffer (" + last_diag + ")");
         return false;
     }
 
@@ -869,6 +1029,7 @@ private:
     void (*gbm_device_destroy_)(gbm_device*) = nullptr;
     gbm_bo* (*gbm_bo_create_)(gbm_device*, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
     gbm_bo* (*gbm_bo_create_with_modifiers_)(gbm_device*, uint32_t, uint32_t, uint32_t, const uint64_t*, unsigned int) = nullptr;
+    gbm_bo* (*gbm_bo_create_with_modifiers2_)(gbm_device*, uint32_t, uint32_t, uint32_t, const uint64_t*, unsigned int, uint32_t) = nullptr;
     void (*gbm_bo_destroy_)(gbm_bo*) = nullptr;
     int (*gbm_bo_get_fd_)(gbm_bo*) = nullptr;
     uint32_t (*gbm_bo_get_stride_)(gbm_bo*) = nullptr;
@@ -887,9 +1048,11 @@ private:
     EGLBoolean (*eglDestroyContext_)(EGLDisplay, EGLContext) = nullptr;
     EGLBoolean (*eglMakeCurrent_)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = nullptr;
     const char* (*eglQueryString_)(EGLDisplay, EGLint) = nullptr;
+    EGLint (*eglGetError_)(void) = nullptr;
     __eglMustCastToProperFunctionPointerType (*eglGetProcAddress_)(const char*) = nullptr;
     PfnEglCreateImageKhr eglCreateImageKHR_ = nullptr;
     PfnEglDestroyImageKhr eglDestroyImageKHR_ = nullptr;
+    PfnEglQueryDmaBufModifiersExt eglQueryDmaBufModifiersEXT_ = nullptr;
 
     void (*glGenTextures_)(GLsizei, GLuint*) = nullptr;
     void (*glDeleteTextures_)(GLsizei, const GLuint*) = nullptr;
