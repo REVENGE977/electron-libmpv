@@ -36,6 +36,7 @@ struct FrameDescriptor {
     bool owns_nt_handle = false;
     uintptr_t io_surface = 0;
     bool owns_io_surface = false;
+    std::shared_ptr<void> surface_owner;
 
     // Linux NativePixmap (single-plane RGBA/BGRA/RGBAF16 DMA-BUF)
     int dmabuf_fd = -1;

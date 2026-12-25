@@ -48,6 +48,7 @@ declare module 'electron-libmpv' {
             appName?: string;
             width?: number;
             height?: number;
+            deferLoad?: boolean;
             onEvent?: (event: MpvEvent) => void;
             onFrame?: (frame: MpvFrame) => void;
         }
@@ -95,12 +96,15 @@ declare module 'electron-libmpv' {
     class Mpv {
         constructor(options?: Mpv.MpvOptions);
         initialize(options?: Mpv.MpvInitOptions): Mpv.MpvInitResult;
+        initializeAsync(options?: Mpv.MpvInitOptions): Promise<Mpv.MpvInitResult>;
         resize(width: number, height: number, hdr?: boolean): void;
         releaseFrame(slotId: number, generation?: number): void;
+        setRenderEnabled(enabled: boolean): void;
         enableSoftwareFallback(): boolean;
         command(...args: (string | number | boolean)[]): number;
         property(name: string, value: string | number | boolean): number;
         getRawProperty(name: string, format?: 'string' | 'node'): any;
+        getProperties(specs: Array<string | [string, Mpv.MpvObserveFormat]>): Record<string, any>;
         observeProperty(name: string, format?: Mpv.MpvObserveFormat): number;
         unobserveAll(): number;
         getBackendInfo(): Mpv.MpvBackendInfo;

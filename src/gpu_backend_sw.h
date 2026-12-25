@@ -235,10 +235,11 @@ public:
         }
 
         if (use_rgb0_fallback_) {
+            // 32-bit aligned opaque alpha fill (auto-vectorizes to SSE2/AVX2/NEON).
             for (int y = 0; y < height_; ++y) {
-                uint8_t* row = s.data + static_cast<size_t>(y) * stride_;
+                uint32_t* row32 = reinterpret_cast<uint32_t*>(s.data + static_cast<size_t>(y) * stride_);
                 for (int x = 0; x < width_; ++x) {
-                    row[x * 4 + 3] = 0xFF;
+                    row32[x] |= 0xFF000000U;
                 }
             }
         }

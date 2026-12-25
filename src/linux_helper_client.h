@@ -178,10 +178,12 @@ public:
             InstanceMethod("initialize", &LinuxHelperMpvPlayer::Initialize),
             InstanceMethod("resize", &LinuxHelperMpvPlayer::Resize),
             InstanceMethod("releaseFrame", &LinuxHelperMpvPlayer::ReleaseFrame),
+            InstanceMethod("setRenderEnabled", &LinuxHelperMpvPlayer::SetRenderEnabled),
             InstanceMethod("enableSoftwareFallback", &LinuxHelperMpvPlayer::EnableSoftwareFallback),
             InstanceMethod("command", &LinuxHelperMpvPlayer::Command),
             InstanceMethod("setProperty", &LinuxHelperMpvPlayer::SetProperty),
             InstanceMethod("getProperty", &LinuxHelperMpvPlayer::GetProperty),
+            InstanceMethod("getProperties", &LinuxHelperMpvPlayer::GetProperties),
             InstanceMethod("observeProperty", &LinuxHelperMpvPlayer::ObserveProperty),
             InstanceMethod("unobserveAll", &LinuxHelperMpvPlayer::UnobserveAll),
             InstanceMethod("getBackendInfo", &LinuxHelperMpvPlayer::GetBackendInfo),
@@ -291,22 +293,32 @@ private:
             obj.Set("hdr", Napi::Boolean::New(env, guard->pool->hdr));
             obj.Set("timestamp", Napi::Number::New(env, static_cast<double>(guard->ts)));
 
-            Napi::Object plane = Napi::Object::New(env);
-            plane.Set("stride", Napi::Number::New(env, s.stride));
-            plane.Set("offset", Napi::Number::New(env, static_cast<double>(s.offset)));
-            plane.Set("size", Napi::Number::New(env, static_cast<double>(s.size)));
-            plane.Set("fd", Napi::Number::New(env, s.dmabuf_fd));
+            if (ctx->cached_handle_gen_ != guard->gen) {
+                for (auto& ref : ctx->cached_handles_) ref.Reset();
+                ctx->cached_handle_gen_ = guard->gen;
+            }
+            Napi::Object handle;
+            if (!ctx->cached_handles_[guard->slot_id].IsEmpty()) {
+                handle = ctx->cached_handles_[guard->slot_id].Value();
+            } else {
+                Napi::Object plane = Napi::Object::New(env);
+                plane.Set("stride", Napi::Number::New(env, s.stride));
+                plane.Set("offset", Napi::Number::New(env, static_cast<double>(s.offset)));
+                plane.Set("size", Napi::Number::New(env, static_cast<double>(s.size)));
+                plane.Set("fd", Napi::Number::New(env, s.dmabuf_fd));
 
-            Napi::Array planes = Napi::Array::New(env, 1);
-            planes.Set(static_cast<uint32_t>(0), plane);
+                Napi::Array planes = Napi::Array::New(env, 1);
+                planes.Set(static_cast<uint32_t>(0), plane);
 
-            Napi::Object pixmap = Napi::Object::New(env);
-            pixmap.Set("planes", planes);
-            pixmap.Set("modifier", Napi::String::New(env, s.modifier_str));
-            pixmap.Set("supportsZeroCopyWebGpuImport", Napi::Boolean::New(env, s.supports_zero_copy_webgpu));
+                Napi::Object pixmap = Napi::Object::New(env);
+                pixmap.Set("planes", planes);
+                pixmap.Set("modifier", Napi::String::New(env, s.modifier_str));
+                pixmap.Set("supportsZeroCopyWebGpuImport", Napi::Boolean::New(env, s.supports_zero_copy_webgpu));
 
-            Napi::Object handle = Napi::Object::New(env);
-            handle.Set("nativePixmap", pixmap);
+                handle = Napi::Object::New(env);
+                handle.Set("nativePixmap", pixmap);
+                ctx->cached_handles_[guard->slot_id] = Napi::Persistent(handle);
+            }
             obj.Set("handle", handle);
 
             js_cb.Call({ obj });
@@ -331,7 +343,33 @@ private:
             obj.Set("timestamp", Napi::Number::New(env, static_cast<double>(guard->ts)));
             obj.Set("stride", Napi::Number::New(env, static_cast<double>(guard->sw_pool->stride)));
             if (s.ptr && s.size > 0) {
-                obj.Set("buffer", Napi::Buffer<uint8_t>::Copy(env, static_cast<const uint8_t*>(s.ptr), s.size));
+                bool set_external = false;
+                if (!ctx->external_buffers_unsupported_) {
+                    auto* owner_copy = new std::shared_ptr<linux_client_detail::CachedSwPool>(guard->sw_pool);
+                    napi_value ext_buf = nullptr;
+                    napi_status ext_st = napi_create_external_buffer(
+                        env,
+                        s.size,
+                        s.ptr,
+                        [](napi_env /*env*/, void* /*data*/, void* hint) {
+                            delete static_cast<std::shared_ptr<linux_client_detail::CachedSwPool>*>(hint);
+                        },
+                        owner_copy,
+                        &ext_buf
+                    );
+                    if (ext_st == napi_ok && ext_buf) {
+                        obj.Set("buffer", Napi::Value(env, ext_buf));
+                        set_external = true;
+                    } else {
+                        delete owner_copy;
+                        if (ext_st == napi_no_external_buffers_allowed) {
+                            ctx->external_buffers_unsupported_ = true;
+                        }
+                    }
+                }
+                if (!set_external) {
+                    obj.Set("buffer", Napi::Buffer<uint8_t>::Copy(env, static_cast<const uint8_t*>(s.ptr), s.size));
+                }
             } else {
                 obj.Set("buffer", Napi::Buffer<uint8_t>::New(env, 0));
             }
@@ -746,7 +784,8 @@ private:
                     break;
                 }
 
-                case linux_ipc::EVT_GET_PROP_RESULT: {
+                case linux_ipc::EVT_GET_PROP_RESULT:
+                case linux_ipc::EVT_GET_PROPS_BATCH_RESULT: {
                     uint64_t req_id = 0;
                     if (r.u64(req_id)) {
                         std::lock_guard<std::mutex> lock(prop_mutex_);
@@ -898,6 +937,10 @@ private:
             frame_tsfn_.Release();
             has_frame_tsfn_ = false;
         }
+        for (auto& ref : cached_handles_) {
+            ref.Reset();
+        }
+        cached_handle_gen_ = 0;
     }
 
     Napi::Value Initialize(const Napi::CallbackInfo& info) {
@@ -1069,6 +1112,17 @@ private:
         return env.Undefined();
     }
 
+    Napi::Value SetRenderEnabled(const Napi::CallbackInfo& info) {
+        Napi::Env env = info.Env();
+        if (destroyed_.load(std::memory_order_acquire) || !initialized_.load(std::memory_order_acquire) || info.Length() < 1) {
+            return env.Undefined();
+        }
+        linux_ipc::Writer wr;
+        wr.u8(info[0].ToBoolean().Value() ? 1 : 0);
+        sendCmd(linux_ipc::CMD_SET_RENDER_ENABLED, wr);
+        return env.Undefined();
+    }
+
     Napi::Value EnableSoftwareFallback(const Napi::CallbackInfo& info) {
         Napi::Env env = info.Env();
         if (destroyed_.load(std::memory_order_acquire) || !initialized_.load(std::memory_order_acquire)) return Napi::Boolean::New(env, false);
@@ -1151,6 +1205,78 @@ private:
         uint64_t resp_id = 0;
         if (!rr.u64(resp_id) || resp_id != req_id) return env.Null();
         return linux_client_detail::ReadValueToJs(env, rr);
+    }
+
+    Napi::Value GetProperties(const Napi::CallbackInfo& info) {
+        Napi::Env env = info.Env();
+        Napi::Object out = Napi::Object::New(env);
+        if (destroyed_.load(std::memory_order_acquire) || !initialized_.load(std::memory_order_acquire) ||
+            info.Length() < 1 || !info[0].IsArray()) {
+            return out;
+        }
+
+        Napi::Array specs = info[0].As<Napi::Array>();
+        uint32_t len = specs.Length();
+        std::vector<std::pair<std::string, std::string>> items;
+        items.reserve(len);
+        for (uint32_t i = 0; i < len; ++i) {
+            Napi::Value entry = specs.Get(i);
+            std::string name;
+            std::string fmt = "string";
+            if (entry.IsString()) {
+                name = entry.As<Napi::String>().Utf8Value();
+            } else if (entry.IsArray()) {
+                Napi::Array pair = entry.As<Napi::Array>();
+                if (pair.Length() >= 1 && pair.Get(static_cast<uint32_t>(0)).IsString()) {
+                    name = pair.Get(static_cast<uint32_t>(0)).As<Napi::String>().Utf8Value();
+                }
+                if (pair.Length() >= 2 && pair.Get(static_cast<uint32_t>(1)).IsString()) {
+                    fmt = pair.Get(static_cast<uint32_t>(1)).As<Napi::String>().Utf8Value();
+                }
+            }
+            if (!name.empty()) items.emplace_back(std::move(name), std::move(fmt));
+        }
+        if (items.empty()) return out;
+
+        uint64_t req_id = next_prop_req_id_.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lock(prop_mutex_);
+            pending_prop_req_id_ = req_id;
+            pending_prop_done_ = false;
+            pending_prop_payload_.clear();
+        }
+
+        linux_ipc::Writer wr(64 + items.size() * 24);
+        wr.u64(req_id);
+        wr.u32(static_cast<uint32_t>(items.size()));
+        for (const auto& item : items) {
+            wr.str(item.first);
+            wr.str(item.second);
+        }
+        if (!sendCmd(linux_ipc::CMD_GET_PROPS_BATCH, wr)) {
+            return out;
+        }
+
+        std::vector<uint8_t> resp;
+        {
+            std::unique_lock<std::mutex> lock(prop_mutex_);
+            prop_cv_.wait_for(lock, std::chrono::milliseconds(1000), [this]() { return pending_prop_done_; });
+            if (!pending_prop_done_ || pending_prop_payload_.size() < sizeof(uint64_t)) {
+                return out;
+            }
+            resp = std::move(pending_prop_payload_);
+        }
+
+        linux_ipc::Reader rr(resp.data(), resp.size());
+        uint64_t resp_id = 0;
+        uint32_t count = 0;
+        if (!rr.u64(resp_id) || resp_id != req_id || !rr.u32(count)) return out;
+        for (uint32_t i = 0; i < count; ++i) {
+            std::string key;
+            if (!rr.str(key)) break;
+            out.Set(key, linux_client_detail::ReadValueToJs(env, rr));
+        }
+        return out;
     }
 
     Napi::Value ObserveProperty(const Napi::CallbackInfo& info) {
@@ -1250,6 +1376,9 @@ private:
     int target_width_ = 1280;
     int target_height_ = 720;
     bool target_hdr_ = false;
+    uint64_t cached_handle_gen_ = 0;
+    std::array<Napi::ObjectReference, kSurfacePoolSize> cached_handles_;
+    bool external_buffers_unsupported_ = false;
     std::string custom_libmpv_path_;
     std::string mpv_config_path_;
     std::string app_name_ = "electron-libmpv";

@@ -84,13 +84,50 @@ constexpr GLenum kGlFramebufferComplete = 0x8CD5;
 constexpr GLint kGlRgba8 = 0x8058;
 constexpr GLint kGlRgba16f = 0x881A;
 
-inline HANDLE DuplicateWinNtHandle(HANDLE src) {
-    if (!src) return nullptr;
-    HANDLE dup = nullptr;
-    if (!DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        return nullptr;
+struct SharedExportHandle {
+    ID3D11Texture2D* d3d_tex = nullptr;
+    HANDLE nt_handle = nullptr;
+
+    ~SharedExportHandle() {
+        if (nt_handle) {
+            CloseHandle(nt_handle);
+            nt_handle = nullptr;
+        }
+        if (d3d_tex) {
+            d3d_tex->Release();
+            d3d_tex = nullptr;
+        }
     }
-    return dup;
+};
+
+inline bool CheckD3D11HdrFormatSupport(ID3D11Device* device) {
+    if (!device) return false;
+    UINT support = 0;
+    if (FAILED(device->CheckFormatSupport(DXGI_FORMAT_R16G16B16A16_FLOAT, &support))) {
+        return false;
+    }
+    constexpr UINT kRequired =
+        D3D11_FORMAT_SUPPORT_TEXTURE2D |
+        D3D11_FORMAT_SUPPORT_RENDER_TARGET |
+        D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
+    return (support & kRequired) == kRequired;
+}
+
+inline HMODULE LoadLibraryIfPresent(const std::wstring& exe_dir, const wchar_t* dll_name) {
+    if (!exe_dir.empty()) {
+        std::wstring full = exe_dir + dll_name;
+        if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            HMODULE mod = LoadLibraryW(full.c_str());
+            if (mod) return mod;
+        }
+    }
+    // Check PATH via SearchPathW before LoadLibraryW to avoid slow loader search when absent (Electron 44+).
+    wchar_t found_buf[MAX_PATH];
+    DWORD len = SearchPathW(nullptr, dll_name, nullptr, MAX_PATH, found_buf, nullptr);
+    if (len > 0 && len < MAX_PATH) {
+        return LoadLibraryW(found_buf);
+    }
+    return nullptr;
 }
 
 inline void QueryD3D11AdapterInfo(
@@ -443,9 +480,8 @@ public:
         else glFinish_();
         d3d_context_->Flush();
 
-        HANDLE dup = DuplicateWinNtHandle(s.nt_handle);
-        if (!dup) {
-            out_error = "DuplicateHandle failed for Windows D3D11 shared texture";
+        if (!s.export_handle || !s.export_handle->nt_handle) {
+            out_error = "Windows D3D11 shared handle is null";
             return false;
         }
 
@@ -455,8 +491,9 @@ public:
         out_frame.height = height_;
         out_frame.pixel_format = hdr_active_ ? "rgbaf16" : "bgra";
         out_frame.hdr = hdr_active_;
-        out_frame.nt_handle = reinterpret_cast<uintptr_t>(dup);
-        out_frame.owns_nt_handle = true;
+        out_frame.nt_handle = reinterpret_cast<uintptr_t>(s.export_handle->nt_handle);
+        out_frame.owns_nt_handle = false;
+        out_frame.surface_owner = s.export_handle;
 
         auto now = std::chrono::steady_clock::now().time_since_epoch();
         out_frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
@@ -476,8 +513,7 @@ public:
 
 private:
     struct SurfaceSlot {
-        ID3D11Texture2D* d3d_tex = nullptr;
-        HANDLE nt_handle = nullptr;
+        std::shared_ptr<SharedExportHandle> export_handle;
         EGLImageKHR egl_image = kEglNoImage;
         EGLSurface pbuffer = kEglNoSurface;
         GLuint texture = 0;
@@ -501,19 +537,17 @@ private:
     }
 
     bool loadAngleLibs(std::string& out_error) {
-        // Electron bundles libEGL.dll and libGLESv2.dll next to electron.exe.
+        // Electron <= 43 bundles libEGL.dll and libGLESv2.dll next to electron.exe;
+        // Electron 44+ statically links ANGLE so check presence quickly before loading.
         std::wstring exe_dir = MpvApi::getExeDirWide();
 
-        if (!exe_dir.empty()) {
-            egl_lib_ = LoadLibraryW((exe_dir + L"libEGL.dll").c_str());
+        egl_lib_ = LoadLibraryIfPresent(exe_dir, L"libEGL.dll");
+        if (!egl_lib_) {
+            out_error = "Failed to load Electron's bundled ANGLE (libEGL.dll / libGLESv2.dll)";
+            return false;
         }
-        if (!egl_lib_) egl_lib_ = LoadLibraryW(L"libEGL.dll");
-        if (!exe_dir.empty()) {
-            gles_lib_ = LoadLibraryW((exe_dir + L"libGLESv2.dll").c_str());
-        }
-        if (!gles_lib_) gles_lib_ = LoadLibraryW(L"libGLESv2.dll");
-
-        if (!egl_lib_ || !gles_lib_) {
+        gles_lib_ = LoadLibraryIfPresent(exe_dir, L"libGLESv2.dll");
+        if (!gles_lib_) {
             out_error = "Failed to load Electron's bundled ANGLE (libEGL.dll / libGLESv2.dll)";
             return false;
         }
@@ -579,11 +613,9 @@ private:
     }
 
     bool probeHdrSupport() {
-        SurfaceSlot probe;
-        std::string ignore_err;
-        bool ok = createSlot(probe, 64, 64, true, ignore_err);
-        destroySlot(probe);
-        return ok;
+        // Fast D3D11 format capability check avoids allocating & tearing down a probe texture+FBO
+        // on every app launch. ensureSurface() still auto-falls back to SDR if HDR slot creation fails.
+        return CheckD3D11HdrFormatSupport(d3d_device_);
     }
 
     bool createSlot(SurfaceSlot& slot, int w, int h, bool hdr, std::string& out_error) {
@@ -600,27 +632,27 @@ private:
         // Electron's sharedTexture expects NT HANDLE without keyed mutex for bgra/rgba/rgbaf16.
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
-        HRESULT hr = d3d_device_->CreateTexture2D(&desc, nullptr, &slot.d3d_tex);
-        if (FAILED(hr) || !slot.d3d_tex) {
+        auto exp = std::make_shared<SharedExportHandle>();
+        HRESULT hr = d3d_device_->CreateTexture2D(&desc, nullptr, &exp->d3d_tex);
+        if (FAILED(hr) || !exp->d3d_tex) {
             out_error = "ID3D11Device::CreateTexture2D failed";
             return false;
         }
 
         IDXGIResource1* dxgi_res = nullptr;
-        hr = slot.d3d_tex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&dxgi_res));
+        hr = exp->d3d_tex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&dxgi_res));
         if (FAILED(hr) || !dxgi_res) {
             out_error = "QueryInterface(IDXGIResource1) failed";
-            destroySlot(slot);
             return false;
         }
 
-        hr = dxgi_res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &slot.nt_handle);
+        hr = dxgi_res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &exp->nt_handle);
         dxgi_res->Release();
-        if (FAILED(hr) || !slot.nt_handle) {
+        if (FAILED(hr) || !exp->nt_handle) {
             out_error = "IDXGIResource1::CreateSharedHandle failed";
-            destroySlot(slot);
             return false;
         }
+        slot.export_handle = std::move(exp);
 
         glGenTextures_(1, &slot.texture);
         glBindTexture_(kGlTexture2d, slot.texture);
@@ -634,7 +666,7 @@ private:
             static const EGLint img_attribs[] = { kEglNone };
             slot.egl_image = eglCreateImageKHR_(
                 egl_display_, kEglNoContext, kEglD3d11TextureAngle,
-                reinterpret_cast<EGLClientBuffer>(slot.d3d_tex), img_attribs
+                reinterpret_cast<EGLClientBuffer>(slot.export_handle->d3d_tex), img_attribs
             );
             if (slot.egl_image != kEglNoImage) {
                 glEGLImageTargetTexture2DOES_(kGlTexture2d, slot.egl_image);
@@ -646,7 +678,7 @@ private:
             static const EGLint pb_attribs[] = { kEglNone };
             slot.pbuffer = eglCreatePbufferFromClientBuffer_(
                 egl_display_, kEglD3dTextureAngle,
-                reinterpret_cast<EGLClientBuffer>(slot.d3d_tex), egl_config_, pb_attribs
+                reinterpret_cast<EGLClientBuffer>(slot.export_handle->d3d_tex), egl_config_, pb_attribs
             );
             if (slot.pbuffer != kEglNoSurface) {
                 bound = eglBindTexImage_(egl_display_, slot.pbuffer, kEglBackBuffer) != 0;
@@ -694,14 +726,7 @@ private:
             eglDestroySurface_(egl_display_, s.pbuffer);
             s.pbuffer = kEglNoSurface;
         }
-        if (s.nt_handle) {
-            CloseHandle(s.nt_handle);
-            s.nt_handle = nullptr;
-        }
-        if (s.d3d_tex) {
-            s.d3d_tex->Release();
-            s.d3d_tex = nullptr;
-        }
+        s.export_handle.reset();
     }
 
     void destroySurfaces() {
@@ -958,6 +983,11 @@ public:
             return false;
         }
 
+        if (!s.export_handle || !s.export_handle->d3d_tex || !s.export_handle->nt_handle) {
+            out_error = "Windows WGL/D3D11 shared handle is null";
+            return false;
+        }
+
         if (export_d3d_device_ && export_d3d_context_ && s.staging_tex && s.upload_tex && s.render_tex) {
             d3d_context_->CopyResource(s.staging_tex, s.render_tex);
             D3D11_MAPPED_SUBRESOURCE src_map = {};
@@ -987,19 +1017,13 @@ public:
             }
             export_d3d_context_->Unmap(s.upload_tex, 0);
             d3d_context_->Unmap(s.staging_tex, 0);
-            export_d3d_context_->CopyResource(s.d3d_tex, s.upload_tex);
+            export_d3d_context_->CopyResource(s.export_handle->d3d_tex, s.upload_tex);
             export_d3d_context_->Flush();
         } else {
             if (s.render_tex) {
-                d3d_context_->CopyResource(s.d3d_tex, s.render_tex);
+                d3d_context_->CopyResource(s.export_handle->d3d_tex, s.render_tex);
             }
             d3d_context_->Flush();
-        }
-
-        HANDLE dup = DuplicateWinNtHandle(s.nt_handle);
-        if (!dup) {
-            out_error = "DuplicateHandle failed for Windows WGL/D3D11 shared texture";
-            return false;
         }
 
         out_frame.type = FrameHandleType::WinNtHandle;
@@ -1008,8 +1032,9 @@ public:
         out_frame.height = height_;
         out_frame.pixel_format = hdr_active_ ? "rgbaf16" : "bgra";
         out_frame.hdr = hdr_active_;
-        out_frame.nt_handle = reinterpret_cast<uintptr_t>(dup);
-        out_frame.owns_nt_handle = true;
+        out_frame.nt_handle = reinterpret_cast<uintptr_t>(s.export_handle->nt_handle);
+        out_frame.owns_nt_handle = false;
+        out_frame.surface_owner = s.export_handle;
 
         auto now = std::chrono::steady_clock::now().time_since_epoch();
         out_frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
@@ -1029,11 +1054,10 @@ public:
 
 private:
     struct SurfaceSlot {
-        ID3D11Texture2D* d3d_tex = nullptr;
+        std::shared_ptr<SharedExportHandle> export_handle;
         ID3D11Texture2D* render_tex = nullptr;   // Non-shared WGL_NV_DX_interop2 render target on d3d_device_
         ID3D11Texture2D* staging_tex = nullptr;  // Cross-adapter CPU readback staging texture (only when WGL != Electron GPU)
         ID3D11Texture2D* upload_tex = nullptr;   // Cross-adapter CPU write staging texture on export_d3d_device_
-        HANDLE nt_handle = nullptr;
         HANDLE dx_object = nullptr;
         GLuint texture = 0;
         GLuint fbo = 0;
@@ -1291,11 +1315,11 @@ private:
     }
 
     bool probeHdrSupport() {
-        SurfaceSlot probe;
-        std::string ignore_err;
-        bool ok = createSlot(probe, 64, 64, true, ignore_err);
-        destroySlot(probe);
-        return ok;
+        // Fast D3D11 format support query avoids creating & destroying a probe shared texture + FBO on init.
+        // ensureSurface() still automatically falls back to SDR if HDR slot creation ever fails.
+        if (!CheckD3D11HdrFormatSupport(d3d_device_)) return false;
+        if (export_d3d_device_ && !CheckD3D11HdrFormatSupport(export_d3d_device_)) return false;
+        return true;
     }
 
     bool createSlot(SurfaceSlot& slot, int w, int h, bool hdr, std::string& out_error) {
@@ -1312,27 +1336,27 @@ private:
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
         ID3D11Device* shared_device = export_d3d_device_ ? export_d3d_device_ : d3d_device_;
-        HRESULT hr = shared_device->CreateTexture2D(&desc, nullptr, &slot.d3d_tex);
-        if (FAILED(hr) || !slot.d3d_tex) {
+        auto exp = std::make_shared<SharedExportHandle>();
+        HRESULT hr = shared_device->CreateTexture2D(&desc, nullptr, &exp->d3d_tex);
+        if (FAILED(hr) || !exp->d3d_tex) {
             out_error = "ID3D11Device::CreateTexture2D failed";
             return false;
         }
 
         IDXGIResource1* dxgi_res = nullptr;
-        hr = slot.d3d_tex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&dxgi_res));
+        hr = exp->d3d_tex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&dxgi_res));
         if (FAILED(hr) || !dxgi_res) {
             out_error = "QueryInterface(IDXGIResource1) failed";
-            destroySlot(slot);
             return false;
         }
 
-        hr = dxgi_res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &slot.nt_handle);
+        hr = dxgi_res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &exp->nt_handle);
         dxgi_res->Release();
-        if (FAILED(hr) || !slot.nt_handle) {
+        if (FAILED(hr) || !exp->nt_handle) {
             out_error = "IDXGIResource1::CreateSharedHandle failed";
-            destroySlot(slot);
             return false;
         }
+        slot.export_handle = std::move(exp);
 
         glGenTextures_(1, &slot.texture);
 
@@ -1355,7 +1379,7 @@ private:
 
         if (!slot.dx_object && !export_d3d_device_) {
             slot.dx_object = wglDXRegisterObjectNV_(
-                gl_dx_device_, slot.d3d_tex, slot.texture, kGlTexture2d, kWglAccessReadWriteNv
+                gl_dx_device_, slot.export_handle->d3d_tex, slot.texture, kGlTexture2d, kWglAccessReadWriteNv
             );
         }
 
@@ -1432,10 +1456,6 @@ private:
             glDeleteTextures_(1, &s.texture);
             s.texture = 0;
         }
-        if (s.nt_handle) {
-            CloseHandle(s.nt_handle);
-            s.nt_handle = nullptr;
-        }
         if (s.upload_tex) {
             s.upload_tex->Release();
             s.upload_tex = nullptr;
@@ -1448,10 +1468,7 @@ private:
             s.render_tex->Release();
             s.render_tex = nullptr;
         }
-        if (s.d3d_tex) {
-            s.d3d_tex->Release();
-            s.d3d_tex = nullptr;
-        }
+        s.export_handle.reset();
     }
 
     void destroySurfaces() {

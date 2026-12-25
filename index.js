@@ -19,13 +19,13 @@ class Mpv {
             appName: (typeof options.appName === "string" && options.appName.length > 0) ? options.appName : "electron-libmpv",
             width: clampDim(options.width, 1280),
             height: clampDim(options.height, 720),
+            deferLoad: Boolean(options.deferLoad),
             onEvent: options.onEvent || (() => {}),
             onFrame: options.onFrame || (() => {}),
         });
     }
 
-    initialize(options = {}) {
-        if (!this.player) return { ok: false, error: "Player destroyed" };
+    _buildInitOpts(options = {}) {
         const initOpts = {
             width: clampDim(options.width, 1280),
             height: clampDim(options.height, 720),
@@ -38,7 +38,21 @@ class Mpv {
         if (typeof options.preferredAdapterDeviceId === "number" && options.preferredAdapterDeviceId > 0) {
             initOpts.preferredAdapterDeviceId = options.preferredAdapterDeviceId >>> 0;
         }
-        return this.player.initialize(initOpts);
+        return initOpts;
+    }
+
+    initialize(options = {}) {
+        if (!this.player) return { ok: false, error: "Player destroyed" };
+        return this.player.initialize(this._buildInitOpts(options));
+    }
+
+    initializeAsync(options = {}) {
+        if (!this.player) return Promise.resolve({ ok: false, error: "Player destroyed" });
+        const initOpts = this._buildInitOpts(options);
+        if (typeof this.player.initializeAsync === "function") {
+            return this.player.initializeAsync(initOpts);
+        }
+        return Promise.resolve(this.player.initialize(initOpts));
     }
 
     resize(width, height, hdr) {
@@ -66,6 +80,11 @@ class Mpv {
         }
     }
 
+    setRenderEnabled(enabled) {
+        if (!this.player || typeof this.player.setRenderEnabled !== "function") return;
+        this.player.setRenderEnabled(Boolean(enabled));
+    }
+
     enableSoftwareFallback() {
         return this.player ? this.player.enableSoftwareFallback() : false;
     }
@@ -80,6 +99,22 @@ class Mpv {
 
     getRawProperty(name, format = "string") {
         return this.player ? this.player.getProperty(name, format) : null;
+    }
+
+    getProperties(specs) {
+        if (!this.player || !Array.isArray(specs)) return {};
+        if (typeof this.player.getProperties === "function") {
+            return this.player.getProperties(specs);
+        }
+        const out = {};
+        for (const spec of specs) {
+            if (typeof spec === "string") {
+                out[spec] = this.player.getProperty(spec, "string");
+            } else if (Array.isArray(spec) && typeof spec[0] === "string") {
+                out[spec[0]] = this.player.getProperty(spec[0], spec[1] || "string");
+            }
+        }
+        return out;
     }
 
     observeProperty(name, format = "string") {

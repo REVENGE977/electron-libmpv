@@ -25,6 +25,8 @@ enum MsgType : uint32_t {
     CMD_OBSERVE_PROP = 8,
     CMD_UNOBSERVE_ALL = 9,
     CMD_SHUTDOWN = 10,
+    CMD_SET_RENDER_ENABLED = 11,
+    CMD_GET_PROPS_BATCH = 12,
 
     // Child -> Parent
     EVT_INIT_RESULT = 101,
@@ -35,6 +37,7 @@ enum MsgType : uint32_t {
     EVT_GET_PROP_RESULT = 106,
     EVT_BACKEND_UPDATE = 107,
     EVT_SW_POOL = 108,
+    EVT_GET_PROPS_BATCH_RESULT = 109,
 };
 
 enum PropValType : uint8_t {

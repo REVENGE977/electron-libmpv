@@ -573,6 +573,29 @@ private:
 
             const uint64_t gen = surface_generation_.load(std::memory_order_acquire);
 
+            if (!render_enabled_.load(std::memory_order_acquire)) {
+                if (has_update_frame) {
+                    int skip = 1;
+                    mpv_render_param skip_params[] = {
+                        { MPV_RENDER_PARAM_SKIP_RENDERING, &skip },
+                        { MPV_RENDER_PARAM_INVALID, nullptr },
+                    };
+                    api_.render_context_render(render_ctx_, skip_params);
+                    if (block_vsync) {
+                        if (!vsync_pacer_.waitForNextTick(
+                                display_fps_.load(std::memory_order_acquire),
+                                render_mutex_,
+                                render_cv_,
+                                render_stop_
+                            )) {
+                            break;
+                        }
+                    }
+                    api_.render_context_report_swap(render_ctx_);
+                }
+                continue;
+            }
+
             int slot = backend_->acquireFreeSlot();
             if (slot < 0) {
                 if (has_update_frame) {
@@ -766,6 +789,13 @@ private:
                 api_.set_option_string(mpv_, "linear-downscaling", "no");
                 api_.set_option_string(mpv_, "dither-depth", "no");
                 api_.set_option_string(mpv_, "gpu-shader-cache", "yes");
+                api_.set_option_string(mpv_, "vd-lavc-dr", "yes");
+                api_.set_option_string(mpv_, "opengl-pbo", "yes");
+                api_.set_option_string(mpv_, "cache", "yes");
+                api_.set_option_string(mpv_, "cache-pause-initial", "no");
+                api_.set_option_string(mpv_, "cache-pause-wait", "1");
+                api_.set_option_string(mpv_, "demuxer-readahead-secs", "20");
+                api_.set_option_string(mpv_, "demuxer-seekable-cache", "yes");
                 api_.set_option_string(mpv_, "demuxer-max-bytes", "150MiB");
                 api_.set_option_string(mpv_, "demuxer-max-back-bytes", "75MiB");
 
@@ -854,6 +884,21 @@ private:
                     if (render_redraw_pending_) {
                         render_cv_.notify_one();
                     }
+                }
+                return true;
+            }
+
+            case CMD_SET_RENDER_ENABLED: {
+                uint8_t en = 1;
+                if (!r.u8(en)) return true;
+                bool next = (en != 0);
+                bool prev = render_enabled_.exchange(next, std::memory_order_acq_rel);
+                if (next && !prev) {
+                    {
+                        std::lock_guard<std::mutex> lock(render_mutex_);
+                        render_redraw_pending_ = true;
+                    }
+                    render_cv_.notify_one();
                 }
                 return true;
             }
@@ -959,6 +1004,75 @@ private:
                 return true;
             }
 
+            case CMD_GET_PROPS_BATCH: {
+                uint64_t req_id = 0;
+                uint32_t count = 0;
+                if (!r.u64(req_id) || !r.u32(count)) return true;
+                constexpr uint32_t kMaxBatchProps = 256;
+                if (count > kMaxBatchProps) count = kMaxBatchProps;
+                std::vector<std::pair<std::string, std::string>> specs;
+                specs.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    std::string name, fmt;
+                    if (!r.str(name) || !r.str(fmt)) break;
+                    specs.emplace_back(std::move(name), std::move(fmt));
+                }
+                Writer w(128 + specs.size() * 32);
+                w.u64(req_id);
+                w.u32(static_cast<uint32_t>(specs.size()));
+                for (const auto& spec : specs) {
+                    const std::string& name = spec.first;
+                    const std::string& fmt = spec.second;
+                    w.str(name);
+                    if (!mpv_ || !api_.loaded) {
+                        w.u8(VAL_NULL);
+                    } else if (fmt == "node" || fmt == "json") {
+                        mpv_node node = {};
+                        if (api_.get_property(mpv_, name.c_str(), MPV_FORMAT_NODE, &node) >= 0) {
+                            WriteMpvNode(w, node);
+                            api_.free_node_contents(&node);
+                        } else {
+                            w.u8(VAL_NULL);
+                        }
+                    } else if (fmt == "double" || fmt == "number") {
+                        double v = 0.0;
+                        if (api_.get_property(mpv_, name.c_str(), MPV_FORMAT_DOUBLE, &v) >= 0) {
+                            w.u8(VAL_DOUBLE);
+                            w.f64(v);
+                        } else {
+                            w.u8(VAL_NULL);
+                        }
+                    } else if (fmt == "int64") {
+                        int64_t v = 0;
+                        if (api_.get_property(mpv_, name.c_str(), MPV_FORMAT_INT64, &v) >= 0) {
+                            w.u8(VAL_INT64);
+                            w.i64(v);
+                        } else {
+                            w.u8(VAL_NULL);
+                        }
+                    } else if (fmt == "flag" || fmt == "bool" || fmt == "boolean") {
+                        int flag = 0;
+                        if (api_.get_property(mpv_, name.c_str(), MPV_FORMAT_FLAG, &flag) >= 0) {
+                            w.u8(VAL_BOOL);
+                            w.u8(flag ? 1 : 0);
+                        } else {
+                            w.u8(VAL_NULL);
+                        }
+                    } else {
+                        char* res = api_.get_property_string(mpv_, name.c_str());
+                        if (res) {
+                            w.u8(VAL_STRING);
+                            w.str(res);
+                            api_.free(res);
+                        } else {
+                            w.u8(VAL_NULL);
+                        }
+                    }
+                }
+                sendMsg(EVT_GET_PROPS_BATCH_RESULT, w);
+                return true;
+            }
+
             case CMD_OBSERVE_PROP: {
                 std::string name, fmt;
                 if (!r.str(name) || !r.str(fmt) || !mpv_ || !api_.loaded) return true;
@@ -1054,6 +1168,7 @@ private:
     int target_height_ = 720;
     bool target_hdr_ = false;
     std::atomic<uint64_t> surface_generation_{1};
+    std::atomic<bool> render_enabled_{true};
     std::atomic<double> display_fps_{0.0};
     VsyncPacer vsync_pacer_;
 };

@@ -11,8 +11,10 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "gpu_backend.h"
@@ -191,18 +193,22 @@ public:
 
         glFlush();
 
-        // Retain IOSurface per dispatched frame so a concurrent resize/destroySurfaces()
-        // can never free the IOSurfaceRef before Electron's main thread calls importSharedTexture().
-        CFRetain(s.surface);
+        if (!s.export_surface || !s.export_surface->surface) {
+            out_error = "macOS IOSurface handle is null";
+            return false;
+        }
 
+        // Keep IOSurface alive via shared_ptr across concurrent resize/destroySurfaces()
+        // without per-frame CFRetain/CFRelease overhead.
         out_frame.type = FrameHandleType::MacIOSurface;
         out_frame.slot_id = slot;
         out_frame.width = width_;
         out_frame.height = height_;
         out_frame.pixel_format = hdr_active_ ? "rgbaf16" : "bgra";
         out_frame.hdr = hdr_active_;
-        out_frame.io_surface = reinterpret_cast<uintptr_t>(s.surface);
-        out_frame.owns_io_surface = true;
+        out_frame.io_surface = reinterpret_cast<uintptr_t>(s.export_surface->surface);
+        out_frame.owns_io_surface = false;
+        out_frame.surface_owner = s.export_surface;
 
         auto now = std::chrono::steady_clock::now().time_since_epoch();
         out_frame.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
@@ -221,8 +227,18 @@ public:
     }
 
 private:
-    struct SurfaceSlot {
+    struct SharedIOSurface {
         IOSurfaceRef surface = nullptr;
+        ~SharedIOSurface() {
+            if (surface) {
+                CFRelease(surface);
+                surface = nullptr;
+            }
+        }
+    };
+
+    struct SurfaceSlot {
+        std::shared_ptr<SharedIOSurface> export_surface;
         GLuint texture = 0;
         GLuint fbo = 0;
     };
@@ -281,13 +297,15 @@ private:
         putInt64(kIOSurfaceAllocSize, alloc_size);
         putInt(kIOSurfacePixelFormat, pix_fmt);
 
-        slot.surface = IOSurfaceCreate(dict);
+        auto exp = std::make_shared<SharedIOSurface>();
+        exp->surface = IOSurfaceCreate(dict);
         CFRelease(dict);
 
-        if (!slot.surface) {
+        if (!exp->surface) {
             out_error = "IOSurfaceCreate failed";
             return false;
         }
+        slot.export_surface = std::move(exp);
 
         glGenTextures(1, &slot.texture);
         glBindTexture(GL_TEXTURE_RECTANGLE, slot.texture);
@@ -306,7 +324,7 @@ private:
             h,
             hdr ? GL_RGBA : GL_BGRA,
             hdr ? GL_HALF_FLOAT : GL_UNSIGNED_INT_8_8_8_8_REV,
-            slot.surface,
+            slot.export_surface->surface,
             0
         );
         if (err != kCGLNoError) {
@@ -318,7 +336,7 @@ private:
                 h,
                 hdr ? GL_RGBA : GL_BGRA,
                 hdr ? GL_HALF_FLOAT : GL_UNSIGNED_INT_8_8_8_8_REV,
-                slot.surface,
+                slot.export_surface->surface,
                 0
             );
         }
@@ -353,10 +371,7 @@ private:
             glDeleteTextures(1, &s.texture);
             s.texture = 0;
         }
-        if (s.surface) {
-            CFRelease(s.surface);
-            s.surface = nullptr;
-        }
+        s.export_surface.reset();
     }
 
     void destroySurfaces() {
