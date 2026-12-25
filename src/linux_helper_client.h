@@ -1104,32 +1104,6 @@ private:
         } else if (val.IsNumber()) {
             wr.u8(linux_ipc::VAL_DOUBLE);
             wr.f64(val.As<Napi::Number>().DoubleValue());
-        } else if (guard->sw_pool) {
-            if (guard->slot_id < 0 || guard->slot_id >= kSurfacePoolSize ||
-                guard->gen != ctx->active_sw_generation_.load(std::memory_order_acquire)) {
-                linux_ipc::Writer rw;
-                rw.i32(guard->slot_id);
-                rw.u64(guard->gen);
-                ctx->sendCmd(linux_ipc::CMD_RELEASE_FRAME, rw);
-                return;
-            }
-            const auto& s = guard->sw_pool->slots[guard->slot_id];
-            Napi::Object obj = Napi::Object::New(env);
-            obj.Set("kind", "software");
-            obj.Set("slotId", Napi::Number::New(env, guard->slot_id));
-            obj.Set("generation", Napi::Number::New(env, static_cast<double>(guard->gen)));
-            obj.Set("width", Napi::Number::New(env, guard->sw_pool->width));
-            obj.Set("height", Napi::Number::New(env, guard->sw_pool->height));
-            obj.Set("pixelFormat", Napi::String::New(env, "rgba"));
-            obj.Set("hdr", Napi::Boolean::New(env, false));
-            obj.Set("timestamp", Napi::Number::New(env, static_cast<double>(guard->ts)));
-            obj.Set("stride", Napi::Number::New(env, static_cast<double>(guard->sw_pool->stride)));
-            if (s.ptr && s.size > 0) {
-                obj.Set("buffer", Napi::Buffer<uint8_t>::Copy(env, static_cast<const uint8_t*>(s.ptr), s.size));
-            } else {
-                obj.Set("buffer", Napi::Buffer<uint8_t>::New(env, 0));
-            }
-            js_cb.Call({ obj });
         } else {
             wr.u8(linux_ipc::VAL_STRING);
             wr.str(val.ToString().Utf8Value());
