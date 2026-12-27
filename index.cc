@@ -96,8 +96,9 @@ mpv_format ParseObserveFormat(const std::string& fmt) {
 std::vector<std::unique_ptr<RenderBackend>> CreateGpuBackends() {
     std::vector<std::unique_ptr<RenderBackend>> candidates;
 #ifdef _WIN32
-    // Electron <= 43 bundles libEGL.dll / libGLESv2.dll; Electron 44+ statically links ANGLE,
-    // so fall back seamlessly to WGL + WGL_NV_DX_interop2 -> D3D11 shared NT handle.
+    // WinAngleD3D11Backend loads standalone ANGLE (libGLESv2.dll + libEGL.dll) from alongside
+    // libmpv-2.dll (e.g. resources\libmpv\) or next to electron.exe (Electron <= 43). If ANGLE
+    // DLLs are not bundled on Electron 44+, fall back to WGL + WGL_NV_DX_interop2 -> D3D11 NT handle.
     candidates.push_back(std::make_unique<WinAngleD3D11Backend>());
     candidates.push_back(std::make_unique<WinWglD3D11Backend>());
 #elif defined(__APPLE__)
@@ -990,9 +991,13 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
     api_.set_option_string(mpv_, "audio-client-name", app_name_.c_str());
     api_.set_option_string(mpv_, "video-timing-offset", "0");
     api_.set_option_string(mpv_, "video-sync", "audio");
-    api_.set_option_string(mpv_, "hwdec", "auto-safe");
 #ifdef _WIN32
+    // Prioritize zero-copy d3d11va (via ANGLE d3d11-egl) and nvdec, with hardware D3D11VA/NVDEC
+    // copy-back fallback so WGL fallback or unsupported zero-copy profiles never drop to 8-bit DXVA2 or CPU decode.
+    api_.set_option_string(mpv_, "hwdec", "d3d11va,nvdec,d3d11va-copy,nvdec-copy,auto-copy");
     api_.set_option_string(mpv_, "d3d11va-zero-copy", "yes");
+#else
+    api_.set_option_string(mpv_, "hwdec", "auto-safe");
 #endif
     api_.set_option_string(
         mpv_,

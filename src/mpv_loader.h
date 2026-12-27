@@ -100,13 +100,17 @@ struct MpvApi {
         return out;
     }
 
-    static std::wstring getExeDirWide() {
+    static std::wstring getModuleDirWide(HMODULE mod) {
         std::wstring buf(32768, L'\0');
-        DWORD len = GetModuleFileNameW(nullptr, &buf[0], static_cast<DWORD>(buf.size()));
+        DWORD len = GetModuleFileNameW(mod, &buf[0], static_cast<DWORD>(buf.size()));
         if (len == 0 || len >= buf.size()) return std::wstring();
         buf.resize(len);
         size_t slash = buf.find_last_of(L"\\/");
         return slash != std::wstring::npos ? buf.substr(0, slash + 1) : std::wstring();
+    }
+
+    static std::wstring getExeDirWide() {
+        return getModuleDirWide(nullptr);
     }
 #endif
 
@@ -138,6 +142,8 @@ struct MpvApi {
 
         std::wstring exe_dir = getExeDirWide();
         if (!exe_dir.empty()) {
+            candidates.push_back(exe_dir + L"resources\\libmpv\\libmpv-2.dll");
+            candidates.push_back(exe_dir + L"resources\\libmpv\\mpv-2.dll");
             candidates.push_back(exe_dir + L"libmpv-2.dll");
             candidates.push_back(exe_dir + L"mpv-2.dll");
             candidates.push_back(exe_dir + L"resources\\libmpv-2.dll");

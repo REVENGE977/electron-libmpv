@@ -12,7 +12,7 @@ A package inspired by [mpv.js](https://github.com/Kagami/mpv.js/) for modern Ele
 
 | Platform | GPU Backend | Shared Texture Handle | HDR Support | Runtime Library |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | ANGLE (EGL/GLES3) + D3D11 (`angle-d3d11`), fallback to WGL + `WGL_NV_DX_interop2` (`wgl-d3d11`, e.g. Electron 44+) | D3D11 Shared NT Handle (`ntHandle`) | Yes (RGBA16F) | `libmpv-2.dll` |
+| **Windows** | ANGLE (EGL/GLES3) + D3D11 (`angle-d3d11`), fallback to WGL + `WGL_NV_DX_interop2` (`wgl-d3d11` if ANGLE DLLs are absent on Electron 44+) | D3D11 Shared NT Handle (`ntHandle`) | Yes (RGBA16F) | `libmpv-2.dll` (+ `libEGL.dll`, `libGLESv2.dll` on Electron 44+) |
 | **Linux** | Headless GBM + EGL DMA-BUF (`egl-dmabuf`) | NativePixmap DMA-BUF FD (`nativePixmap`) | Yes (RGBA16F) | `libmpv.so.2` |
 | **macOS** (11.0+) | CGL OpenGL 3.2 Core + IOSurface (`cgl-iosurface`) | `IOSurfaceRef` (`ioSurface`) | Yes (64RGBAHalf) | `libmpv.2.dylib` |
 | **Fallback (All)** | Software (`MPV_RENDER_API_TYPE_SW`) | RGBA CPU Buffer (`software`) | No | Any of the above |
@@ -33,7 +33,7 @@ The `mpv` C headers are bundled in this repository and `libmpv` is loaded dynami
 
 You only need the compiled `libmpv` shared library available at runtime:
 
-* **Windows**: Download `libmpv` (for example from [mpv-player-windows](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/)). Place `libmpv-2.dll` next to your Electron executable, in `resources\libmpv-2.dll`, in the working directory, or on `PATH`.
+* **Windows**: Download `libmpv` (for example from [mpv-player-windows](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/)). Place `libmpv-2.dll` in `resources\libmpv\libmpv-2.dll`, next to your Electron executable, in `resources\libmpv-2.dll`, or on `PATH`. On Electron 44+ (where ANGLE is statically linked into `electron.exe`), bundle standalone ANGLE `libEGL.dll` and `libGLESv2.dll` alongside `libmpv-2.dll` inside `resources\libmpv\` to enable the zero-copy `angle-d3d11` + `d3d11va` pipeline.
 * **Linux**: Install `libmpv` via your distribution's package manager (for example `sudo apt install libmpv2` on Debian/Ubuntu, `sudo pacman -S mpv` on Arch, or `sudo dnf install mpv-libs` on Fedora).
 * **macOS**: Install via Homebrew (`brew install mpv`) or bundle `libmpv.2.dylib` inside your app's `Frameworks` or `Resources` directory.
 

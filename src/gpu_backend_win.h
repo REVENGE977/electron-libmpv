@@ -19,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "gpu_backend.h"
 
@@ -235,7 +236,7 @@ public:
     }
 
     bool init(const MpvApi& api, mpv_handle* mpv, mpv_render_context** out_ctx, std::string& out_error) override {
-        if (!loadAngleLibs(out_error)) {
+        if (!loadAngleLibs(api, out_error)) {
             cleanupContext();
             return false;
         }
@@ -349,6 +350,20 @@ public:
             { MPV_RENDER_PARAM_INVALID, nullptr },
         };
 
+        // Avoid probing legacy D3D9 dxva2-egl on a pure-D3D11 ANGLE context (which logs a noisy
+        // "Failed to create EGL surface" error at startup) unless the user explicitly configured
+        // gpu-hwdec-interop in mpv.conf. Restore "auto" if render_context_create fails so fallback
+        // backends (e.g. WinWglD3D11Backend) start with default interop probing.
+        bool forced_d3d11_egl_interop = false;
+        if (api.get_property_string && api.free && api.set_property_string) {
+            char* cur_interop = api.get_property_string(mpv, "gpu-hwdec-interop");
+            bool is_auto = !cur_interop || std::strcmp(cur_interop, "auto") == 0;
+            if (cur_interop) api.free(cur_interop);
+            if (is_auto && api.set_property_string(mpv, "gpu-hwdec-interop", "d3d11-egl") >= 0) {
+                forced_d3d11_egl_interop = true;
+            }
+        }
+
         int err = api.render_context_create(out_ctx, mpv, params);
         if (err == MPV_ERROR_INVALID_PARAMETER || err == MPV_ERROR_NOT_IMPLEMENTED) {
             mpv_render_param legacy_params[] = {
@@ -359,6 +374,9 @@ public:
             err = api.render_context_create(out_ctx, mpv, legacy_params);
         }
         if (err < 0) {
+            if (forced_d3d11_egl_interop && api.set_property_string) {
+                api.set_property_string(mpv, "gpu-hwdec-interop", "auto");
+            }
             out_error = std::string("mpv_render_context_create (Windows ANGLE) failed: ") + api.error_string(err);
             cleanupContext();
             return false;
@@ -500,21 +518,85 @@ private:
         return nullptr;
     }
 
-    bool loadAngleLibs(std::string& out_error) {
-        // Electron bundles libEGL.dll and libGLESv2.dll next to electron.exe.
-        std::wstring exe_dir = MpvApi::getExeDirWide();
+    static HMODULE loadDllFromPath(const std::wstring& full_path) {
+        if (full_path.empty() || GetFileAttributesW(full_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return nullptr;
+        }
+        HMODULE mod = LoadLibraryExW(
+            full_path.c_str(),
+            nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        );
+        if (!mod) {
+            mod = LoadLibraryExW(full_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
+        return mod;
+    }
 
-        if (!exe_dir.empty()) {
-            egl_lib_ = LoadLibraryW((exe_dir + L"libEGL.dll").c_str());
+    static void addCandidateDir(std::vector<std::wstring>& dirs, std::wstring dir) {
+        if (dir.empty()) return;
+        if (dir.back() != L'\\' && dir.back() != L'/') {
+            dir.push_back(L'\\');
         }
-        if (!egl_lib_) egl_lib_ = LoadLibraryW(L"libEGL.dll");
-        if (!exe_dir.empty()) {
-            gles_lib_ = LoadLibraryW((exe_dir + L"libGLESv2.dll").c_str());
+        for (const auto& existing : dirs) {
+            if (_wcsicmp(existing.c_str(), dir.c_str()) == 0) return;
         }
-        if (!gles_lib_) gles_lib_ = LoadLibraryW(L"libGLESv2.dll");
+        dirs.push_back(std::move(dir));
+    }
+
+    bool loadAngleLibs(const MpvApi& api, std::string& out_error) {
+        // Electron <= 43 bundles libEGL.dll and libGLESv2.dll next to electron.exe, while
+        // Electron 44+ statically links ANGLE into electron.exe without exporting EGL symbols.
+        // Search alongside libmpv-2.dll (e.g. resources\libmpv\) first so apps can bundle
+        // standalone ANGLE DLLs isolated from electron.exe, then fall back to <exeDir>.
+        std::vector<std::wstring> candidate_dirs;
+        if (api.lib_handle) {
+            addCandidateDir(candidate_dirs, MpvApi::getModuleDirWide(api.lib_handle));
+        }
+        if (!api.loaded_path.empty()) {
+            std::wstring loaded_wide = MpvApi::utf8ToWide(api.loaded_path);
+            size_t slash = loaded_wide.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                addCandidateDir(candidate_dirs, loaded_wide.substr(0, slash + 1));
+            }
+        }
+        std::wstring exe_dir = MpvApi::getExeDirWide();
+        if (!exe_dir.empty()) {
+            addCandidateDir(candidate_dirs, exe_dir + L"resources\\libmpv\\");
+            addCandidateDir(candidate_dirs, exe_dir);
+        }
+
+        // Load libGLESv2.dll BEFORE libEGL.dll from the same directory:
+        // 1. ANGLE's libEGL.dll dynamically calls LoadLibraryW(L"libGLESv2.dll") by bare name;
+        //    preloading libGLESv2.dll ensures it binds to the matching bundled binary.
+        // 2. Preloading libEGL.dll into the process module table ensures libmpv's d3d11-egl
+        //    interop (LoadLibraryA("libEGL.dll")) reuses our active ANGLE module & EGLDisplay.
+        for (const auto& dir : candidate_dirs) {
+            gles_lib_ = loadDllFromPath(dir + L"libGLESv2.dll");
+            if (!gles_lib_) continue;
+            egl_lib_ = loadDllFromPath(dir + L"libEGL.dll");
+            if (egl_lib_) break;
+            FreeLibrary(gles_lib_);
+            gles_lib_ = nullptr;
+        }
 
         if (!egl_lib_ || !gles_lib_) {
-            out_error = "Failed to load Electron's bundled ANGLE (libEGL.dll / libGLESv2.dll)";
+            constexpr DWORD kSafeBareFlags =
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                LOAD_LIBRARY_SEARCH_SYSTEM32 |
+                LOAD_LIBRARY_SEARCH_USER_DIRS;
+            gles_lib_ = LoadLibraryExW(L"libGLESv2.dll", nullptr, kSafeBareFlags);
+            if (gles_lib_) {
+                egl_lib_ = LoadLibraryExW(L"libEGL.dll", nullptr, kSafeBareFlags);
+                if (!egl_lib_) {
+                    FreeLibrary(gles_lib_);
+                    gles_lib_ = nullptr;
+                }
+            }
+        }
+
+        if (!egl_lib_ || !gles_lib_) {
+            out_error = "Failed to load ANGLE (libGLESv2.dll / libEGL.dll)";
             return false;
         }
 
@@ -731,8 +813,8 @@ private:
         }
         if (d3d_context_) { d3d_context_->Release(); d3d_context_ = nullptr; }
         if (d3d_device_) { d3d_device_->Release(); d3d_device_ = nullptr; }
-        if (gles_lib_) { FreeLibrary(gles_lib_); gles_lib_ = nullptr; }
         if (egl_lib_) { FreeLibrary(egl_lib_); egl_lib_ = nullptr; }
+        if (gles_lib_) { FreeLibrary(gles_lib_); gles_lib_ = nullptr; }
     }
 
     ID3D11Device* d3d_device_ = nullptr;
