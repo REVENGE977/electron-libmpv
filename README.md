@@ -39,6 +39,8 @@ You only need the compiled `libmpv` shared library available at runtime:
 
 You can also specify a custom library path at runtime by passing `libmpvPath` to the `Mpv` constructor or by setting the `ELECTRON_LIBMPV_PATH` environment variable.
 
+On Linux, set `ELECTRON_LIBMPV_FORCE_LINEAR=1` to use only linear GPU buffers. This is a troubleshooting option for black video on drivers that cannot share tiled buffers with Electron; the layout in use is printed to stderr as `[electron-libmpv] DMA-BUF surfaces: ...`. If playback became slower or fell back to software rendering, set `ELECTRON_LIBMPV_SKIP_IMPORT_CHECK=1` to use buffers without first checking that Electron can import them; this can bring back black video on affected drivers. On multi-GPU systems, set `ELECTRON_LIBMPV_DRM_DEVICE` (for example `/dev/dri/renderD129`) to the GPU Electron renders on.
+
 ## Installation
 
 ```sh

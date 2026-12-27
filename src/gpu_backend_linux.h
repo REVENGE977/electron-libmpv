@@ -10,8 +10,12 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <map>
+#include <set>
 #include <string>
+#include <tuple>
 #include <unistd.h>
+#include <vector>
 
 #include "gpu_backend.h"
 
@@ -95,8 +99,22 @@ constexpr uint64_t kDrmFormatModLinear = 0ULL;
 constexpr uint32_t kGbmFormatArgb8888 = 0x34325241U;        // fourcc('A','R','2','4')
 constexpr uint32_t kGbmFormatAbgr8888 = 0x34324241U;        // fourcc('A','B','2','4')
 constexpr uint32_t kGbmFormatAbgr16161616f = 0x48344241U;   // fourcc('A','B','4','H')
+constexpr uint32_t kGbmBoUseScanout = (1U << 0);
 constexpr uint32_t kGbmBoUseRendering = (1U << 2);
 constexpr uint32_t kGbmBoUseLinear = (1U << 4);
+constexpr uint32_t kGbmBoImportFdModifier = 0x5504;
+
+// ABI mirror of `struct gbm_import_fd_modifier_data` from gbm.h (GBM_MAX_PLANES == 4).
+struct GbmImportFdModifierData {
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t num_fds;
+    int fds[4];
+    int strides[4];
+    int offsets[4];
+    uint64_t modifier;
+};
 
 typedef EGLDisplay (*PfnEglGetPlatformDisplayExt)(EGLenum, void*, const EGLint*);
 typedef EGLImageKHR (*PfnEglCreateImageKhr)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint*);
@@ -122,6 +140,11 @@ public:
         preferred_device_id_ = device_id;
     }
 
+    static bool envFlag(const char* name) {
+        const char* value = std::getenv(name);
+        return value && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }
+
     static bool readSysfsHex(const std::string& path, uint32_t& out) {
         FILE* f = std::fopen(path.c_str(), "r");
         if (!f) return false;
@@ -137,6 +160,9 @@ public:
             cleanupContext();
             return false;
         }
+
+        force_linear_ = envFlag("ELECTRON_LIBMPV_FORCE_LINEAR");
+        skip_import_check_ = envFlag("ELECTRON_LIBMPV_SKIP_IMPORT_CHECK");
 
         // Open DRM render node for headless GBM + separate DRM file description for zero-copy VAAPI.
         // CRITICAL: libva/iHD MUST use its own independent open() of /dev/dri/renderD* (separate
@@ -185,7 +211,9 @@ public:
                     adapter_vendor_id_ = cand.vendor;
                     adapter_device_id_ = cand.device;
                     adapter_description_ = cand.path;
+                    drm_device_path_ = cand.path;
                     vaapi_drm_fd_ = open(cand.path.c_str(), O_RDWR | O_CLOEXEC);
+                    openImportProbeDevice(cand.path);
                     break;
                 }
                 close(fd);
@@ -401,7 +429,7 @@ public:
         hdr_active_ = use_hdr;
 
         for (int i = 0; i < kSurfacePoolSize; ++i) {
-            if (!createSlot(slots_[i], width_, height_, hdr_active_, out_error)) {
+            if (!createLiveSlot(slots_[i], width_, height_, hdr_active_, out_error)) {
                 if (hdr_active_) {
                     // Gracefully fall back to 8-bit SDR if 16F DMA-BUF import fails on this GPU.
                     destroySurfaces();
@@ -417,6 +445,7 @@ public:
 
         surfaces_ready_ = true;
         out_recreated = true;
+        logSurfaceLayout();
         return true;
     }
 
@@ -583,6 +612,8 @@ private:
         gbm_bo_get_offset_ = reinterpret_cast<decltype(gbm_bo_get_offset_)>(dlsym(gbm_lib_, "gbm_bo_get_offset"));
         gbm_bo_get_modifier_ = reinterpret_cast<decltype(gbm_bo_get_modifier_)>(dlsym(gbm_lib_, "gbm_bo_get_modifier"));
         gbm_bo_get_plane_count_ = reinterpret_cast<decltype(gbm_bo_get_plane_count_)>(dlsym(gbm_lib_, "gbm_bo_get_plane_count"));
+        gbm_device_is_format_supported_ = reinterpret_cast<decltype(gbm_device_is_format_supported_)>(dlsym(gbm_lib_, "gbm_device_is_format_supported"));
+        gbm_bo_import_ = reinterpret_cast<decltype(gbm_bo_import_)>(dlsym(gbm_lib_, "gbm_bo_import"));
 
         eglGetDisplay_ = reinterpret_cast<decltype(eglGetDisplay_)>(dlsym(egl_lib_, "eglGetDisplay"));
         eglGetPlatformDisplay_ = reinterpret_cast<decltype(eglGetPlatformDisplay_)>(dlsym(egl_lib_, "eglGetPlatformDisplay"));
@@ -658,13 +689,14 @@ private:
         const char* electron_fmt;
     };
 
-    gbm_bo* allocBoWithModifiers(int w, int h, uint32_t gbm_fmt, const uint64_t* mods, unsigned int count) const {
+    // Both allocators update `usage` to the flags the returned BO was really allocated with.
+    gbm_bo* allocBoWithModifiers(int w, int h, uint32_t gbm_fmt, const uint64_t* mods, unsigned int count, uint32_t& usage) const {
         if (!mods || count == 0) return nullptr;
         gbm_bo* bo = nullptr;
         if (gbm_bo_create_with_modifiers2_) {
             bo = gbm_bo_create_with_modifiers2_(
                 gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
-                gbm_fmt, mods, count, kGbmBoUseRendering
+                gbm_fmt, mods, count, usage
             );
         }
         if (!bo && gbm_bo_create_with_modifiers_) {
@@ -672,8 +704,22 @@ private:
                 gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
                 gbm_fmt, mods, count
             );
+            if (bo) usage = kGbmBoUseScanout;  // Implied by the older entry point.
         }
         return bo;
+    }
+
+    // Electron imports every buffer for scanout, so ask for a displayable layout first and only fall
+    // back to a plain render target when the driver cannot allocate one.
+    gbm_bo* allocBoPreferScanout(int w, int h, uint32_t gbm_fmt, uint32_t& usage) const {
+        const uint32_t width = static_cast<uint32_t>(w);
+        const uint32_t height = static_cast<uint32_t>(h);
+        gbm_bo* bo = gbm_bo_create_(gbm_dev_, width, height, gbm_fmt, usage | kGbmBoUseScanout);
+        if (bo) {
+            usage |= kGbmBoUseScanout;
+            return bo;
+        }
+        return gbm_bo_create_(gbm_dev_, width, height, gbm_fmt, usage);
     }
 
     std::vector<uint64_t> queryRenderableTiledModifiers(uint32_t gbm_fmt) const {
@@ -698,14 +744,102 @@ private:
         }
         if (returned > count) returned = count;
 
+        // Usage step 1 of createSlot() allocates with; see allocBoWithModifiers().
+        const uint32_t usage = gbm_bo_create_with_modifiers2_ ? kGbmBoUseRendering : kGbmBoUseScanout;
         result.reserve(static_cast<size_t>(returned));
         for (EGLint i = 0; i < returned; ++i) {
             if (external_only[i] != 0) continue;
             uint64_t mod = static_cast<uint64_t>(mods[i]);
             if (mod == kDrmFormatModInvalid || mod == kDrmFormatModLinear) continue;
+            auto known = layout_usable_.find(LayoutKey{ gbm_fmt, mod, usage });
+            if (known != layout_usable_.end() && !known->second) continue;
             result.push_back(mod);
         }
         return result;
+    }
+
+    // Opens a second GBM device used only by isImportableByElectron(), with its own open() so probe
+    // imports do not share the render device's DRM file description.
+    void openImportProbeDevice(const std::string& path) {
+        if (skip_import_check_ || !gbm_bo_import_) return;
+        probe_drm_fd_ = open(path.c_str(), O_RDWR | O_CLOEXEC);
+        if (probe_drm_fd_ < 0) return;
+        probe_gbm_dev_ = gbm_create_device_(probe_drm_fd_);
+        if (!probe_gbm_dev_) {
+            close(probe_drm_fd_);
+            probe_drm_fd_ = -1;
+        }
+    }
+
+    // Repeats the import Electron's GPU process performs on every frame (Chromium
+    // ui/gfx/linux/gbm_wrapper.cc, CreateBufferFromHandle). Chromium always asks for
+    // GBM_BO_USE_SCANOUT, and Mesa's radeonsi rejects layouts its display engine cannot scan out:
+    // e.g. on Renoir/Cezanne the 64K_D_X modifier renders fine here but is not displayable at 32bpp.
+    // Electron reports that failure only in its GPU process log, never to JS, so an unimportable
+    // layout shows up as a permanently black video. This assumes Electron renders on the same GPU.
+    // Verdicts are cached so resizing does not repeat the import. The key includes the allocation
+    // usage because one modifier can be importable only when allocated for scanout, and because
+    // DRM_FORMAT_MOD_INVALID covers both linear and tiled BOs.
+    bool isImportableByElectron(
+        int fd, int w, int h, uint32_t gbm_fmt, uint32_t stride, uint64_t offset, uint64_t modifier,
+        uint32_t usage
+    ) {
+        if (offset != 0) return false;  // Chromium requires plane 0 at offset 0.
+        if (!probe_gbm_dev_) return true;  // Cannot check; keep the previous behaviour.
+
+        const LayoutKey key{ gbm_fmt, modifier, usage };
+        auto known = layout_usable_.find(key);
+        if (known != layout_usable_.end()) return known->second;
+
+        GbmImportFdModifierData data = {};
+        data.width = static_cast<uint32_t>(w);
+        data.height = static_cast<uint32_t>(h);
+        data.format = gbm_fmt;
+        data.num_fds = 1;
+        data.fds[0] = fd;
+        data.strides[0] = static_cast<int>(stride);
+        data.modifier = modifier;
+        gbm_bo* imported = gbm_bo_import_(probe_gbm_dev_, kGbmBoImportFdModifier, &data, kGbmBoUseScanout);
+        layout_usable_[key] = imported != nullptr;
+        if (!imported) return false;
+        gbm_bo_destroy_(imported);
+        import_probed_ = true;
+        return true;
+    }
+
+    // Some drivers (Chromium names NVIDIA) misbehave when a BO keeps being used after an import of it
+    // was destroyed. If creating this slot ran a probe, discard the probed BO and allocate a fresh
+    // one, which then uses the cached verdict.
+    bool createLiveSlot(SurfaceSlot& slot, int w, int h, bool hdr, std::string& out_error) {
+        constexpr int kMaxProbePasses = 4;
+        for (int pass = 0; pass < kMaxProbePasses; ++pass) {
+            import_probed_ = false;
+            if (!createSlot(slot, w, h, hdr, out_error)) return false;
+            if (!import_probed_) return true;
+            destroySlot(slot);
+        }
+        out_error = "GBM returned a different buffer layout on every allocation";
+        return false;
+    }
+
+    // Written to stderr, which the helper inherits from Electron, so it appears in terminal logs.
+    // Only logged when the layout changes, not on every resize.
+    void logSurfaceLayout() {
+        const SurfaceSlot& s = slots_[0];
+        if (layout_logged_ && s.modifier == logged_modifier_ && s.pixel_format == logged_format_) return;
+        layout_logged_ = true;
+        logged_modifier_ = s.modifier;
+        logged_format_ = s.pixel_format;
+        std::fprintf(
+            stderr,
+            "[electron-libmpv] DMA-BUF surfaces: device=%s format=%s modifier=0x%llx (%s) import-check=%s%s\n",
+            drm_device_path_.c_str(),
+            s.pixel_format.c_str(),
+            static_cast<unsigned long long>(s.modifier),
+            s.modifier == kDrmFormatModLinear ? "linear" : (s.modifier == kDrmFormatModInvalid ? "implicit" : "tiled"),
+            probe_gbm_dev_ ? "passed" : (skip_import_check_ ? "skipped" : "unavailable"),
+            force_linear_ ? " force-linear" : ""
+        );
     }
 
     // Takes ownership of `bo`: stores it in `slot.bo` on success, destroys it on failure.
@@ -715,6 +849,7 @@ private:
         const FormatCandidate& cand,
         int w,
         int h,
+        uint32_t usage,
         std::string& last_diag
     ) {
         if (!bo) return false;
@@ -737,6 +872,20 @@ private:
             static_cast<uint64_t>(stride) * static_cast<uint64_t>(h),
             fd_size > 0 ? static_cast<uint64_t>(fd_size) : 0
         );
+
+        if (!isImportableByElectron(fd, w, h, cand.gbm_fmt, stride, offset, modifier, usage)) {
+            char buf[128];
+            std::snprintf(
+                buf, sizeof(buf),
+                "not importable by Electron (fmt=0x%08x, mod=0x%llx)",
+                cand.gbm_fmt,
+                static_cast<unsigned long long>(modifier)
+            );
+            last_diag = buf;
+            close(fd);
+            gbm_bo_destroy_(bo);
+            return false;
+        }
 
         std::vector<EGLint> attribs = {
             kLinuxEglWidth, w,
@@ -833,25 +982,41 @@ private:
         std::string last_diag;
 
         for (const auto& cand : candidates) {
+            // Chromium makes the same check before importing, so skip formats it would refuse.
+            if (probe_gbm_dev_ && gbm_device_is_format_supported_ &&
+                !gbm_device_is_format_supported_(probe_gbm_dev_, cand.gbm_fmt, kGbmBoUseScanout)) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "format not supported for scanout (fmt=0x%08x)", cand.gbm_fmt);
+                last_diag = buf;
+                continue;
+            }
+
             // 1. Prefer explicit GPU-native single-plane tiled modifiers advertised as
             //    non-external-only by EGL. Using gbm_bo_create_with_modifiers(2) avoids
             //    implicit gbm_bo_create() modifier bugs (e.g. Mesa 26.3.2 iris) and skips
             //    multi-plane CCS modifiers while retaining fast tiled FBO bandwidth.
-            if (has_dmabuf_modifiers_ && (gbm_bo_create_with_modifiers2_ || gbm_bo_create_with_modifiers_)) {
+            //    tryAttachBo() also rejects layouts Electron could not import; the loop then retries
+            //    with the driver's next preferred modifier. Scanout is not requested here: radeonsi
+            //    ignores it when picking a modifier, and other drivers may reject the whole list.
+            if (!force_linear_ && has_dmabuf_modifiers_ && (gbm_bo_create_with_modifiers2_ || gbm_bo_create_with_modifiers_)) {
                 std::vector<uint64_t> tiled_mods = queryRenderableTiledModifiers(cand.gbm_fmt);
                 const size_t max_attempts = tiled_mods.size();
                 for (size_t attempt = 0; attempt < max_attempts && !tiled_mods.empty(); ++attempt) {
+                    uint32_t usage = kGbmBoUseRendering;
                     gbm_bo* bo = allocBoWithModifiers(
-                        w, h, cand.gbm_fmt, tiled_mods.data(), static_cast<unsigned int>(tiled_mods.size())
+                        w, h, cand.gbm_fmt, tiled_mods.data(), static_cast<unsigned int>(tiled_mods.size()), usage
                     );
                     if (!bo) break;
                     int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
                     uint64_t chosen = gbm_bo_get_modifier_ ? gbm_bo_get_modifier_(bo) : kDrmFormatModInvalid;
                     if (planes == 1 && chosen != kDrmFormatModInvalid) {
-                        if (tryAttachBo(slot, bo, cand, w, h, last_diag)) {
+                        if (tryAttachBo(slot, bo, cand, w, h, usage, last_diag)) {
                             return true;
                         }
                     } else {
+                        if (planes != 1 && chosen != kDrmFormatModInvalid) {
+                            layout_usable_[LayoutKey{ cand.gbm_fmt, chosen, usage }] = false;
+                        }
                         gbm_bo_destroy_(bo);
                     }
                     auto it = std::find(tiled_mods.begin(), tiled_mods.end(), chosen);
@@ -866,19 +1031,19 @@ private:
             //    or returned no usable tiled modifiers. If import/FBO creation fails, fall through
             //    to linear for the same format instead of skipping directly to the next format.
             bool tried_implicit_rendering = false;
-            if (has_dmabuf_modifiers_) {
-                gbm_bo* tiled = gbm_bo_create_(
-                    gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h), cand.gbm_fmt, kGbmBoUseRendering
-                );
+            if (!force_linear_ && has_dmabuf_modifiers_ && implicit_unusable_.count(cand.gbm_fmt) == 0) {
+                uint32_t usage = kGbmBoUseRendering;
+                gbm_bo* tiled = allocBoPreferScanout(w, h, cand.gbm_fmt, usage);
                 if (tiled) {
                     int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(tiled) : 1;
                     uint64_t mod = gbm_bo_get_modifier_ ? gbm_bo_get_modifier_(tiled) : kDrmFormatModInvalid;
                     if (planes == 1 && mod != kDrmFormatModInvalid) {
                         tried_implicit_rendering = true;
-                        if (tryAttachBo(slot, tiled, cand, w, h, last_diag)) {
+                        if (tryAttachBo(slot, tiled, cand, w, h, usage, last_diag)) {
                             return true;
                         }
                     } else {
+                        implicit_unusable_.insert(cand.gbm_fmt);  // Do not retry on every resize.
                         gbm_bo_destroy_(tiled);
                     }
                 }
@@ -887,11 +1052,16 @@ private:
             // 3. Explicit linear modifier fallback (highest cross-driver compatibility).
             if (gbm_bo_create_with_modifiers2_ || gbm_bo_create_with_modifiers_) {
                 uint64_t linear_mod = kDrmFormatModLinear;
-                gbm_bo* bo = allocBoWithModifiers(w, h, cand.gbm_fmt, &linear_mod, 1);
+                uint32_t usage = kGbmBoUseRendering | kGbmBoUseScanout;
+                gbm_bo* bo = allocBoWithModifiers(w, h, cand.gbm_fmt, &linear_mod, 1, usage);
+                if (!bo) {
+                    usage = kGbmBoUseRendering;
+                    bo = allocBoWithModifiers(w, h, cand.gbm_fmt, &linear_mod, 1, usage);
+                }
                 if (bo) {
                     int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
                     if (planes == 1) {
-                        if (tryAttachBo(slot, bo, cand, w, h, last_diag)) {
+                        if (tryAttachBo(slot, bo, cand, w, h, usage, last_diag)) {
                             return true;
                         }
                     } else {
@@ -902,14 +1072,12 @@ private:
 
             // 4. Legacy linear flag fallback.
             {
-                gbm_bo* bo = gbm_bo_create_(
-                    gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
-                    cand.gbm_fmt, kGbmBoUseRendering | kGbmBoUseLinear
-                );
+                uint32_t usage = kGbmBoUseRendering | kGbmBoUseLinear;
+                gbm_bo* bo = allocBoPreferScanout(w, h, cand.gbm_fmt, usage);
                 if (bo) {
                     int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
                     if (planes == 1) {
-                        if (tryAttachBo(slot, bo, cand, w, h, last_diag)) {
+                        if (tryAttachBo(slot, bo, cand, w, h, usage, last_diag)) {
                             return true;
                         }
                     } else {
@@ -920,14 +1088,13 @@ private:
 
             // 5. Last-resort implicit rendering BO fallback (drivers without modifier support
             //    or returning DRM_FORMAT_MOD_INVALID).
-            if (!tried_implicit_rendering) {
-                gbm_bo* bo = gbm_bo_create_(
-                    gbm_dev_, static_cast<uint32_t>(w), static_cast<uint32_t>(h), cand.gbm_fmt, kGbmBoUseRendering
-                );
+            if (!force_linear_ && !tried_implicit_rendering) {
+                uint32_t usage = kGbmBoUseRendering;
+                gbm_bo* bo = allocBoPreferScanout(w, h, cand.gbm_fmt, usage);
                 if (bo) {
                     int planes = gbm_bo_get_plane_count_ ? gbm_bo_get_plane_count_(bo) : 1;
                     if (planes == 1) {
-                        if (tryAttachBo(slot, bo, cand, w, h, last_diag)) {
+                        if (tryAttachBo(slot, bo, cand, w, h, usage, last_diag)) {
                             return true;
                         }
                     } else {
@@ -983,6 +1150,14 @@ private:
             if (eglTerminate_) eglTerminate_(egl_display_);
             egl_display_ = kLinuxEglNoDisplay;
         }
+        if (probe_gbm_dev_ && gbm_device_destroy_) {
+            gbm_device_destroy_(probe_gbm_dev_);
+            probe_gbm_dev_ = nullptr;
+        }
+        if (probe_drm_fd_ >= 0) {
+            close(probe_drm_fd_);
+            probe_drm_fd_ = -1;
+        }
         if (gbm_dev_ && gbm_device_destroy_) {
             gbm_device_destroy_(gbm_dev_);
             gbm_dev_ = nullptr;
@@ -1009,6 +1184,18 @@ private:
     uint32_t adapter_device_id_ = 0;
     std::string adapter_description_;
     gbm_device* gbm_dev_ = nullptr;
+    gbm_device* probe_gbm_dev_ = nullptr;
+    int probe_drm_fd_ = -1;
+    std::string drm_device_path_;
+    using LayoutKey = std::tuple<uint32_t, uint64_t, uint32_t>;  // GBM format, modifier, allocation usage
+    std::map<LayoutKey, bool> layout_usable_;
+    std::set<uint32_t> implicit_unusable_;  // GBM formats whose implicit layout cannot be exported
+    bool import_probed_ = false;
+    bool force_linear_ = false;
+    bool skip_import_check_ = false;
+    bool layout_logged_ = false;
+    uint64_t logged_modifier_ = kDrmFormatModInvalid;
+    std::string logged_format_;
     EGLDisplay egl_display_ = kLinuxEglNoDisplay;
     EGLContext egl_context_ = kLinuxEglNoContext;
     bool using_gles_ = false;
@@ -1036,6 +1223,8 @@ private:
     uint32_t (*gbm_bo_get_offset_)(gbm_bo*, int) = nullptr;
     uint64_t (*gbm_bo_get_modifier_)(gbm_bo*) = nullptr;
     int (*gbm_bo_get_plane_count_)(gbm_bo*) = nullptr;
+    int (*gbm_device_is_format_supported_)(gbm_device*, uint32_t, uint32_t) = nullptr;
+    gbm_bo* (*gbm_bo_import_)(gbm_device*, uint32_t, void*, uint32_t) = nullptr;
 
     EGLDisplay (*eglGetDisplay_)(EGLNativeDisplayType) = nullptr;
     EGLDisplay (*eglGetPlatformDisplay_)(EGLenum, void*, const EGLAttrib*) = nullptr;
