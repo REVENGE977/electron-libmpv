@@ -999,10 +999,11 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
 #else
     api_.set_option_string(mpv_, "hwdec", "auto-safe");
 #endif
+    // %23% gives the length of the status list. Without it, mpv splits the list at its commas and only keeps 408.
     api_.set_option_string(
         mpv_,
         "stream-lavf-o",
-        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=408,429,500,502,503,504,reconnect_delay_max=15"
+        "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%23%408,429,500,502,503,504,reconnect_delay_max=15"
     );
     api_.set_option_string(mpv_, "keep-open", "no");
     api_.set_option_string(mpv_, "idle", "yes");
