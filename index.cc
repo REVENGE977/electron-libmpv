@@ -158,6 +158,8 @@ private:
 
     void ShutdownInternal(bool from_cleanup_hook = false);
     void SyncDisplayFpsFromMpv();
+    int64_t SuspendVideoTrack();
+    void RestoreVideoTrack(int64_t vid);
     void DrainMpvEvents(Napi::Env env, Napi::Function js_callback);
     void RenderThreadMain(bool prefer_gpu);
 
@@ -217,6 +219,7 @@ private:
     bool target_hdr_ = false;
     std::atomic<uint64_t> surface_generation_{1};
     std::atomic<double> display_fps_{0.0};
+    std::atomic<int64_t> active_vid_{0};  // selected video track, 0 when there is none
     VsyncPacer vsync_pacer_;
 
     std::string custom_libmpv_path_;
@@ -365,6 +368,18 @@ void MpvPlayer::SyncDisplayFpsFromMpv() {
     }
 }
 
+int64_t MpvPlayer::SuspendVideoTrack() {
+    const int64_t vid = active_vid_.load(std::memory_order_acquire);
+    if (vid <= 0) return 0;
+    const char* off = "no";
+    return api_.set_property_async(mpv_, 0, "vid", MPV_FORMAT_STRING, &off) >= 0 ? vid : 0;
+}
+
+void MpvPlayer::RestoreVideoTrack(int64_t vid) {
+    if (vid <= 0) return;
+    api_.set_property_async(mpv_, 0, "vid", MPV_FORMAT_INT64, &vid);
+}
+
 void MpvPlayer::CallEventJs(Napi::Env env, Napi::Function js_cb, MpvPlayer* ctx, EventDispatch* data) {
     std::unique_ptr<EventDispatch> guard(data);
     if (!env || !js_cb || js_cb.IsEmpty() || !guard || !guard->alive ||
@@ -504,6 +519,16 @@ void MpvPlayer::DrainMpvEvents(Napi::Env env, Napi::Function js_callback) {
             case MPV_EVENT_PROPERTY_CHANGE: {
                 if (ev->reply_userdata == 2) {
                     SyncDisplayFpsFromMpv();
+                    emit = false;
+                    break;
+                }
+                if (ev->reply_userdata == 3) {
+                    // "no" and "auto" are not integers, so they arrive without data.
+                    auto* vid = static_cast<mpv_event_property*>(ev->data);
+                    active_vid_.store(
+                        vid && vid->data && vid->format == MPV_FORMAT_INT64 ? *static_cast<int64_t*>(vid->data) : 0,
+                        std::memory_order_release
+                    );
                     emit = false;
                     break;
                 }
@@ -746,6 +771,9 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
                 std::lock_guard<std::mutex> blk(backend_mutex_);
                 old_backend = std::move(backend_);
             }
+            // Freeing the render context makes mpv drop the video track with an error, which ends files that have
+            // no audio. Deselect the track first and select it again below. Only async calls are safe on this thread.
+            const int64_t restore_vid = SuspendVideoTrack();
             old_backend->shutdown(api_, render_ctx_);
             old_backend.reset();
             render_ctx_ = nullptr;
@@ -757,6 +785,7 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
                 if (!sw_backend->ensureSurface(req_w, req_h, false, sw_recreated, sw_err)) {
                     sw_backend->shutdown(api_, render_ctx_);
                     render_ctx_ = nullptr;
+                    RestoreVideoTrack(restore_vid);
                     break;
                 }
                 {
@@ -774,10 +803,12 @@ void MpvPlayer::RenderThreadMain(bool prefer_gpu) {
                     backend_adapter_description_.clear();
                     backend_cross_adapter_bridge_ = false;
                 }
+                RestoreVideoTrack(restore_vid);
                 consecutive_render_errors = 0;
                 do_resize = false;
                 force_redraw = true;
             } else {
+                RestoreVideoTrack(restore_vid);
                 break;
             }
         }
@@ -1042,6 +1073,7 @@ Napi::Value MpvPlayer::Initialize(const Napi::CallbackInfo& info) {
 
     SyncDisplayFpsFromMpv();
     api_.observe_property(mpv_, 2, "display-fps-override", MPV_FORMAT_DOUBLE);
+    api_.observe_property(mpv_, 3, "vid", MPV_FORMAT_INT64);
     api_.request_log_messages(mpv_, "warn");
     api_.set_wakeup_callback(mpv_, &MpvPlayer::OnMpvWakeup, this);
 
